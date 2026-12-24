@@ -1,8 +1,19 @@
+<div align="center">
+
 # FileFlow
 
-**Edit the same DaVinci Resolve project on a Windows desktop and a Mac laptop, with your media on your own machines.**
+**One DaVinci Resolve project. Two computers. Nothing to relink.**
 
-Copy a card to the desktop. Proxies are made there and land on the laptop by themselves. Open the project on either computer and the clips are online, with no relinking.
+Copy a card to your Windows desktop. Proxies are made there and land on your Mac laptop by themselves.<br>
+Your media stays on your own machines, and it works with the free version of Resolve.
+
+[Set up](docs/setup.md) · [Edit a shoot](docs/workflow.md) · [How it works](docs/how-it-works.md) · [Limits](#limits)
+
+<img src="docs/hero.png" width="100%" alt="The same six clips on a Windows desktop and a Mac laptop. The desktop makes proxies while the card copies, and finished ones are ready to edit on the laptop.">
+
+<sub>An illustration with sample clips. FileFlow runs in the background and has no window like this.</sub>
+
+</div>
 
 > **Status: early.** It runs on one real setup so far (Windows 11 with an NVIDIA card, Apple Silicon Mac, free Resolve 21). Setup is manual and expects you to be comfortable with a terminal.
 
@@ -13,6 +24,17 @@ Copy a card to the desktop. Proxies are made there and land on the laptop by the
 - **No relinking.** Both computers share one folder layout, joined by Resolve's own Mapped Mounts.
 - **Full-size files when there's time.** Originals of active shoots download after proxies, pause while a card is copying, slow down while Resolve is open, and resume after a dropped connection.
 - **Safe cleanup.** Finishing a project checks every file against the desktop with SHA-256 before freeing space on the laptop. FileFlow never deletes footage on the desktop.
+
+## No relinking
+
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/paths-dark.png">
+  <img src="docs/paths-light.png" width="760" alt="A clip, a song and a sound effect, each with its Windows path and matching Mac path">
+</picture>
+
+</div>
 
 ## How it works
 
@@ -34,12 +56,14 @@ flowchart LR
 
 ## Measured
 
-Two computers on the same home Wi-Fi, three 50–96 MB camera clips copied from the Mac to the desktop:
+<div align="center">
 
-| Step | Time |
-| --- | --- |
-| Clip finished copying → its proxy is on the laptop | 13–23 s |
-| Last clip copied → every proxy is on the laptop | 13 s |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/timing-dark.png">
+  <img src="docs/timing-light.png" width="760" alt="Seconds from a clip finishing its copy to its proxy being on the laptop: 13 for a 50 MB clip, 23 for 55 MB and 13 for 96 MB">
+</picture>
+
+</div>
 
 Your network and footage will change these numbers. The card copy itself still runs at Wi-Fi speed.
 
