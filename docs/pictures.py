@@ -28,3 +28,16 @@ tim='<div class=box><h2>From copied to ready in seconds</h2><p>Time from a clip 
 tx='.ch{display:grid;grid-template-columns:92px 1fr 44px;gap:16px 16px;align-items:center;margin:26px 0 20px}.ch b{font-weight:600;text-align:right}.tr{height:14px;border-radius:7px;background:var(--card)}.tr div{height:100%;border-radius:7px;background:var(--ac)}.ft{color:var(--mu);font-size:13.5px}'
 for t in("dark","light"):
     open(f"paths-{t}.html","w").write(page(t,maps,mx)); open(f"timing-{t}.html","w").write(page(t,tim,tx))
+IC={"folder":'<path d="M3 6.5h6l2 2.5h10v10H3z"/>',"card":'<path d="M6 3h9l4 4v14H6zM9.5 6.5v3M12.5 6.5v3"/>',"film":'<path d="M3 5h18v14H3zM7.5 5v14M16.5 5v14M3 12h18"/>',"laptop":'<path d="M5 5h14v10H5zM2.5 19h19"/>',"note":'<path d="M9 17.5V5l10-2v12.500"/><circle cx=6.500 cy=17.500 r=2.500 /><circle cx=16.500 cy=15.500 r=2.500 />',"db":'<ellipse cx=12 cy=5.500 rx=8 ry=2.500 /><path d="M4 5.500v13c0 1.400 3.600 2.500 8 2.500s8-1.100 8-2.500v-13M4 12c0 1.400 3.600 2.500 8 2.500s8-1.100 8-2.500"/>',"cut":'<path d="M3 5h18v14H3zM10 9l5 3-5 3z"/>'}
+def node(i,t,s): return f'<div class=nd><svg viewBox="0 0 24 24">{IC[i]}</svg><div><b>{t}</b><span>{s}</span></div></div>'
+def flow(n,t,d,dash=""):
+    h={"r":"M264 8l7 6-7 6","l":"M16 8l-7 6 7 6","b":"M264 8l7 6-7 6M16 8l-7 6 7 6"}[d]
+    return f'<div class=fl><p><i>{n}</i>{t}</p><svg viewBox="0 0 280 28"><path d="M9 14H271" {dash}/><path d="{h}"/></svg></div>'
+rows=[("folder","Media folder","Every original lives here",1,"Copy the card","l","","card","SD card","Copied in Finder"),
+("film","Proxy maker","A light copy of each clip",2,"Proxies, always first","r","","laptop","ResolveLocal","Ready to edit, off the Wi-Fi"),
+("folder","Originals","Full-size camera files",3,"Full size, when there’s time","r",'stroke-dasharray="2 7"',"laptop","Local cache","For grading and export"),
+("note","Shared sounds","Music and effects",4,"Sounds you add","l","","note","New sounds","Saved while you edit"),
+("db","Project library","One copy of every project",5,"The project itself","b","","cut","DaVinci Resolve","Open it on either computer")]
+fb='<div class=box><div class=g><h2>Windows desktop</h2><span></span><h2>Mac laptop</h2>'+"".join(node(a,b,c)+flow(n,t,d,x)+node(e,f,g) for a,b,c,n,t,d,x,e,f,g in rows)+'</div></div>'
+fx='.g{display:grid;grid-template-columns:262px 1fr 262px;gap:12px 14px;align-items:center}.g h2{padding-left:4px;margin-bottom:2px}.nd{background:var(--card);border-radius:12px;padding:13px 15px;display:flex;gap:13px;align-items:center}.nd svg{width:25px;flex:none;fill:none;stroke:var(--mu);stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round}.nd b{display:block;font-weight:500}.nd span{color:var(--mu);font-size:13.5px}.fl{text-align:center}.fl p{font-size:14px}.fl i{font-style:normal;font-weight:600;color:var(--ac);margin-right:7px}.fl svg{display:block;width:100%;fill:none;stroke:var(--ac);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}'
+for t in("dark","light"): open(f"flow-{t}.html","w").write(page(t,fb,fx))

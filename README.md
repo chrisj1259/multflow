@@ -40,21 +40,14 @@ Your media stays on your own machines, and it works with the free version of Res
 
 ## How it works
 
-```mermaid
-flowchart LR
-  card([SD card]) -->|copy in Finder| media[(Media folder)]
-  subgraph PC[Windows desktop]
-    media --> job[proxyjob.ps1<br/>makes proxies]
-    job --> media
-    db[(Resolve project library)]
-  end
-  media -->|proxies first,<br/>then originals| sync[resolve-proxy-sync.py]
-  subgraph Mac[Mac laptop]
-    sync --> local[(~/ResolveLocal)]
-    local --> resolve[DaVinci Resolve]
-  end
-  db <--> resolve
-```
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.png">
+  <img src="docs/flow-light.png" width="100%" alt="How files move. 1: the SD card is copied from the Mac to the desktop's media folder. 2: proxies go to the laptop first. 3: full-size files follow when there is time. 4: sounds added on the laptop go to the desktop. 5: both computers open the same project library.">
+</picture>
+
+</div>
 
 ## Measured
 
