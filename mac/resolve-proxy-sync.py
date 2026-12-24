@@ -9,9 +9,9 @@ Reads go over ssh/scp, not SMB: macOS (Network Volumes privacy) blocks launchd j
 reading /Volumes, and the symlinks only need the mount for Resolve, which has access.
 """
 from pathlib import Path
-import shutil, json, base64, hashlib, ipaddress, re, threading, urllib.parse, zlib
+import shutil, json, base64, hashlib, ipaddress, re, threading, unicodedata, urllib.parse, zlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-import fcntl, os, signal, subprocess, sys, tempfile, time
+import contextlib, fcntl, os, signal, subprocess, sys, tempfile, time
 
 CACHE = Path.home() / "Library/Application Support/FileFlow/originals"
 PINS = CACHE.parent / "pins.txt"
@@ -21,7 +21,14 @@ FARM = str(Path.home() / "ResolveLocal")
 LOG = str(Path.home() / "Library/Logs/resolve-proxy-sync.log")
 SKIP = ("CacheClip/", ".resolve-backups/")
 PC = ADDRESS = REMOTE = SMB = ""  # configure() fills these from CONFIG
-LEVELS = {}
+LEVELS, MAPPINGS, KEEP = {}, {}, ()
+PREFS = Path.home() / "Library/Preferences/Blackmagic Design/DaVinci Resolve"
+VIDEO = (".mp4", ".mov", ".mxf", ".avi", ".mts", ".m4v")
+UPLOAD = VIDEO + (".mkv", ".webm", ".wav", ".mp3", ".aac", ".m4a", ".aif", ".aiff", ".flac", ".ogg", ".opus", ".wma",
+                  ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".heic", ".webp", ".gif", ".bmp", ".psd", ".exr", ".dpx",
+                  ".dng", ".arw", ".srt", ".vtt", ".ass", ".cube", ".3dl")
+SMALL = 200e6   # bytes; smaller uploads do not wait for a card copy. The PC reports them as one, too
+QUIET = 10      # seconds a new local file must be unchanged before it is uploaded
 TAILSCALE = "/usr/local/bin/tailscale"
 RESERVE = 30 * 1024**3
 PASS = 60       # seconds before a pass pauses its originals and lets the app in
@@ -42,7 +49,7 @@ def log(msg):
 
 def configure():
     """Read this machine's settings. Any problem stops FileFlow before it changes something."""
-    global PC, ADDRESS, REMOTE, SMB, LEVELS
+    global PC, ADDRESS, REMOTE, SMB, LEVELS, MAPPINGS, KEEP
     try:
         c = json.loads(CONFIG.read_text())
         name = r"[^\W_][\w. $-]*"
@@ -54,9 +61,16 @@ def configure():
         levels = c.get("project_levels", {})
         if not isinstance(levels, dict) or not all(type(n) is int and 1 <= n <= 5 for n in levels.values()):
             raise ValueError('"project_levels" needs whole numbers from 1 to 5')
+        mappings, keep = c.get("mappings", {}), c.get("keep_local", [])
+        if not isinstance(mappings, dict) or not all(isinstance(v, str) for v in mappings.values()):
+            raise ValueError('"mappings" needs a folder name for each folder')
+        if not isinstance(keep, list) or not all(isinstance(k, str) and re.fullmatch(name, k) for k in keep):
+            raise ValueError('"keep_local" needs a list of top folder names')
     except (OSError, ValueError, AttributeError) as e:
         sys.exit(f"FileFlow settings problem in {CONFIG}: {e}. Nothing was changed.")
     PC, ADDRESS, REMOTE, LEVELS = f"{c['host']}:{c['root']}/", address, "/Volumes/" + c["share"], levels
+    MAPPINGS = {os.path.expanduser(k): v for k, v in mappings.items()}
+    KEEP = tuple(k + "/" for k in keep)
     SMB = f"smb://{urllib.parse.quote(c['user'])}@{address}/{urllib.parse.quote(c['share'])}"
 
 
@@ -209,6 +223,132 @@ def stream(rel, part, stop, opts):
             proc.stderr.close()
 
 
+RECEIVE = r"""
+import hashlib, json, os, re, shutil, sys, unicodedata
+q = json.loads(sys.stdin.buffer.readline())
+long = (lambda p: '\\\\?\\' + p) if os.name == 'nt' else (lambda p: p)
+nfc = lambda n: unicodedata.normalize('NFC', n)
+fold = lambda n: nfc(n).casefold()
+
+def say(**answer):
+    print(json.dumps(answer), flush=True)
+    if 'status' in answer:
+        sys.exit()
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(long(path), 'rb') as f:
+        while block := f.read(1048576):
+            h.update(block)
+    return h.hexdigest()
+
+def compare():
+    same = os.path.isfile(long(target)) and os.path.getsize(long(target)) == q['size'] and sha(target) == q['sha']
+    s = os.stat(long(target))
+    say(status='done' if same else 'conflict', name='/'.join(names),
+        pc=f'{s.st_size}\t{s.st_mtime_ns // 100 + 621355968000000000}')
+
+parts = q['rel'].split('/')
+for n in parts:
+    if (n in ('', '.', '..') or re.search(r'[<>:"|?*\\\x00-\x1f]', n) or n[-1] in '. '
+            or re.match(r'(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])\s*(\.|$)', n, re.I)):
+        say(status='refused', why='Windows cannot store the name "' + n + '"')
+root = here = os.path.realpath(q['root'])
+names = []
+for i, n in enumerate(parts):
+    # Windows keeps both forms of an accented name apart, so match what is there already.
+    there = [e for e in os.listdir(long(here)) if fold(e) == fold(n)]
+    names.append(n if n in there else there[0] if there else nfc(n))
+    target = os.path.join(here, names[-1])
+    if i == len(parts) - 1:
+        break
+    if not there:
+        os.mkdir(long(target))
+    if not os.path.isdir(long(target)) or os.path.commonpath([root, os.path.realpath(target)]) != root:
+        say(status='refused', why='its folder is not inside the media folder')
+    here = target
+if os.path.lexists(long(target)):
+    compare()
+part = os.path.join(here, '.' + names[-1] + '.' + q['sha'][:16] + '.part')
+for e in os.listdir(long(here)):  # older versions of this same upload
+    if (e.startswith('.' + names[-1] + '.') and re.fullmatch(r'[0-9a-f]{16}\.part', e[len(names[-1]) + 2:])
+            and e != os.path.basename(part)):
+        os.remove(long(os.path.join(here, e)))
+have = os.path.getsize(long(part)) if os.path.exists(long(part)) else 0
+if have > q['size']:
+    os.remove(long(part))
+    have = 0
+if shutil.disk_usage(long(here)).free < q['size'] - have + 5 * 1024**3:
+    sys.exit('the PC disk is almost full')
+say(offset=have)
+with open(long(part), 'ab') as f:
+    while have < q['size']:
+        block = sys.stdin.buffer.read1(min(1048576, q['size'] - have))
+        if not block:
+            sys.exit()  # paused or cut off; the next try continues here
+        f.write(block)
+        have += len(block)
+    f.flush()
+    os.fsync(f.fileno())
+if sha(part) != q['sha']:
+    os.remove(long(part))
+    sys.exit('the copy did not match, starting again')
+os.utime(long(part), ns=(q['mtime'], q['mtime']))
+if os.name != 'nt' and os.path.lexists(target):
+    compare()
+try:
+    os.rename(long(part), long(target))  # on Windows this never replaces a file
+except FileExistsError:
+    os.remove(long(part))
+compare()
+"""
+
+
+def upload(rel, stop, opts):
+    """Send one new local file. The PC names it only when all of it matches. Returns the PC's answer, or None when stop() asked for a pause."""
+    with open(os.open(os.path.join(FARM, rel), os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+        info, h = os.fstat(f.fileno()), hashlib.sha256()
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+        proc = subprocess.Popen(ssh(opts, python(RECEIVE)), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        try:
+            proc.stdin.write(json.dumps({"root": PC.partition(":")[2], "rel": rel, "size": info.st_size,
+                                         "mtime": info.st_mtime_ns, "sha": h.hexdigest()}).encode() + b"\n")
+            proc.stdin.flush()
+            answer = json.loads(proc.stdout.readline())
+            if "offset" in answer:
+                f.seek(answer["offset"])
+                share, begin, sent, rate = SHARE if resolve_open() else 0, None, 0, None
+                for block in iter(lambda: f.read(65536), b""):
+                    if stop():
+                        return None
+                    current = os.fstat(f.fileno())
+                    if (current.st_size, current.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+                        raise OSError("changed while it was being sent")
+                    proc.stdin.write(block)
+                    sent += len(block)
+                    # Same measuring as SEND: 2 MB fill the buffers, 4 MB show the speed.
+                    if share and rate:
+                        time.sleep(max(0, begin + sent / rate - time.monotonic()))
+                    elif share and sent >= (2 << 20 if begin is None else 4 << 20):
+                        rate = begin and sent / max(time.monotonic() - begin, 0.001) * share
+                        begin, sent = time.monotonic(), 0
+                proc.stdin.flush()
+                answer = json.loads(proc.stdout.readline())
+            return {**answer, "size": info.st_size, "mtime": info.st_mtime_ns}
+        except (BrokenPipeError, ValueError):
+            proc.kill()
+            raise subprocess.CalledProcessError(proc.wait(), "ssh", stderr=proc.stderr.read())
+        finally:
+            proc.kill()
+            proc.wait()
+            for pipe in (proc.stdout, proc.stderr):
+                pipe.close()
+            with contextlib.suppress(BrokenPipeError):
+                proc.stdin.close()
+
+
 # Answers as soon as the file list has new content or a card copy starts or ends.
 # .activity: "copying" or "idle", then the number of proxies still to make.
 WATCH = r"""
@@ -349,8 +489,7 @@ def discover(entries):
     # Remember old folders permanently so a finished shoot stays finished.
     known = PINS.with_name("projects.txt")
     previous = read_set(known)
-    current = {project(r) for r in entries if r.lower().endswith(
-        (".mp4", ".mov", ".mxf", ".avi", ".mts", ".m4v")) and not is_proxy(r)}
+    current = {project(r) for r in entries if r.lower().endswith(VIDEO) and not is_proxy(r)}
     current.discard(None)
     pins = read_set(PINS)
     if known.exists() and current - previous:
@@ -444,6 +583,16 @@ def manage(action, folder):
     if folder not in pins:
         raise ValueError("This project is no longer active.")
     files = originals(folder)
+    # Files made on this Mac go too, once the PC has them, under the PC's spelling of their names.
+    seen, own = uploads(), {}
+    for rel, info in local_files():
+        if fold(rel).startswith(fold(folder) + "/"):
+            last = seen.get(rel, {})
+            ok = last.get("status") == "done" and [last["size"], last["mtime"]] == [info.st_size, info.st_mtime_ns]
+            if action == "--finish" and not ok:
+                raise ValueError(f"{rel} has not reached the PC yet. Nothing was cleared. Check Status.")
+            own[Path(FARM, rel)] = rel, (info.st_size, info.st_mtime_ns)
+            files.append((Path(FARM, rel), last.get("name", rel)))
     size = sum(p.stat().st_size for p, _ in files)
     if action == "--size":
         print(f"{len(files)} local files ({size / 1e9:.2f} GB)")
@@ -462,15 +611,180 @@ def manage(action, folder):
         if (Path(FARM) / rel).parent.resolve() != (Path(FARM) / rel).parent:
             raise ValueError("Unexpected link in the local folder. Cleanup stopped.")
     require_closed()
+    for path, (rel, before) in own.items():
+        if (path.stat().st_size, path.stat().st_mtime_ns) != before:
+            raise ValueError(f"{rel} changed during the check. Nothing was cleared.")
     for path, rel in files:
         link = Path(FARM) / rel
-        if link.is_symlink() and os.readlink(link) == str(path):
+        if path not in own and link.is_symlink() and os.readlink(link) == str(path):
             set_link(rel, os.path.join(REMOTE, rel))
-    for path, _ in files + originals(folder, partial=True):
+    for path, name in files + originals(folder, partial=True):
         path.unlink()
+        if path in own:
+            set_link(own[path][0], os.path.join(REMOTE, name))
     save_set(PINS, pins - {folder})
     log(f"finished {folder}, cleared {size} bytes of local originals")
     print(f"Finished. Cleared {size / 1e9:.2f} GB of local copies. Windows files and proxies are unchanged.")
+
+
+def local_files():
+    """(relative path, stat) of media that lives in ResolveLocal itself: not links, caches or proxies."""
+    folders = [FARM]
+    while folders:
+        with os.scandir(folders.pop()) as items:
+            for item in items:
+                if item.name.startswith(".") or item.name.lower() in ("proxy", "proxymedia", "cacheclip"):
+                    continue
+                if item.is_dir(follow_symlinks=False):
+                    folders.append(item.path)
+                elif item.is_file(follow_symlinks=False) and item.name.lower().endswith(UPLOAD):
+                    info = item.stat(follow_symlinks=False)
+                    if info.st_size:  # some programs create an empty file first
+                        yield os.path.relpath(item.path, FARM), info
+
+
+def fold(rel):
+    return unicodedata.normalize("NFC", rel).casefold()
+
+
+def uploads(new=None):
+    """What happened to each local file, by relative path. Saves new when given."""
+    path = PINS.with_name("uploads.json")
+    if new is not None:
+        new = {rel: u for rel, u in new.items() if os.path.lexists(os.path.join(FARM, rel))}
+        path.with_suffix(".new").write_text(json.dumps(new, indent=1))
+        path.with_suffix(".new").replace(path)
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def being_written(path):
+    out = subprocess.run(["/usr/sbin/lsof", "-w", "-F", "a", "--", path], capture_output=True, text=True).stdout
+    return any(line in ("aw", "au") for line in out.splitlines())
+
+
+def to_upload(entries, stamps):
+    """(size, path) of local files the PC may not have, or may have with other content. Smallest first."""
+    on_pc = {fold(r): f"{entries[r]}\t{stamps.get(r, 0)}" for r in entries}
+    seen, now, found = uploads(), time.time(), []
+    for rel, info in local_files():
+        last, there = seen.get(rel), on_pc.get(fold(rel))
+        if last and [last["size"], last["mtime"]] == [info.st_size, info.st_mtime_ns]:
+            if last["status"] == "failed":
+                if now < last["retry"]:
+                    continue
+            # A finished upload that later vanishes from the PC was removed there on purpose.
+            elif last.get("pc") == there or last["status"] == "done" and there is None:
+                continue
+        if now - info.st_ctime >= QUIET and not being_written(os.path.join(FARM, rel)):
+            found.append((info.st_size, rel))
+    return sorted(found)
+
+
+def mapping_problems():
+    """Resolve rewrites config.dat from .config.data, so a row must be in both to last."""
+    problems = []
+    for name, pattern in (("config.dat", r"Site\.1\.FS\.(\d+)\.(Mapped)?Root = (.*)"),
+                          (".config.data", r"IoFs(Mapped)?Mount_(\d+) = (.*)")):
+        rows = {}
+        with contextlib.suppress(OSError):
+            for line in (PREFS / name).read_text(errors="replace").splitlines():
+                m = re.fullmatch(pattern, line)
+                if m:
+                    number, mapped = m.group(1, 2) if name == "config.dat" else m.group(2, 1)
+                    rows.setdefault(number, {})[bool(mapped)] = m.group(3).strip()
+        for folder, target in MAPPINGS.items():
+            if {False: folder, True: target} not in rows.values():
+                problems.append(f"Resolve on this Mac lost its folder mapping {folder} to {target} ({name}). "
+                                "Clips may show as offline.")
+    return problems
+
+
+def warnings():
+    text = {"conflict": "The PC already has a different file with this name. Rename yours to upload it:",
+            "refused": "This file cannot go to the PC:", "failed": "Not uploaded yet, will retry:"}
+    found = [f"{text[u['status']]} {rel}" + (f" ({u['why']})" if u.get("why") else "")
+             for rel, u in sorted(uploads().items())
+             if u["status"] in text and u.get("tries", 3) >= 3 and os.path.lexists(os.path.join(FARM, rel))]
+    return mapping_problems() + found
+
+
+def notify(text):
+    # Never worth failing or delaying a sync for.
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(["/usr/bin/osascript", "-e", "on run argv", "-e",
+                        'display notification (item 1 of argv) with title "FileFlow"', "-e", "end run", text],
+                       capture_output=True, timeout=10)
+
+
+def clips(entries):
+    """(project, video, its proxy, whether that proxy is in place on this Mac)"""
+    for rel in entries:
+        folder = project(rel)
+        if folder and rel.lower().endswith(VIDEO) and "Proxy" not in rel.split("/") and "ProxyMedia" not in rel.split("/"):
+            proxy = f"{os.path.dirname(rel)}/Proxy/{os.path.splitext(os.path.basename(rel))[0]}.mov"
+            local = os.path.join(FARM, proxy)
+            yield folder, rel, proxy, (proxy in entries and os.path.isfile(local)
+                                       and os.path.getsize(local) == entries[proxy])
+
+
+def announce(entries):
+    """One notification per finished batch of new clips. Returns when to look again, if one is still growing."""
+    path = PINS.with_name("ready.txt")
+    first, known = not path.exists(), read_set(path)
+    fresh, waiting = {}, set()
+    for folder, rel, proxy, ready in clips(entries):
+        if not ready:
+            waiting.add(folder)
+        elif rel not in known:
+            fresh.setdefault(folder, []).append((rel, os.path.getmtime(os.path.join(FARM, proxy))))
+    again = []
+    for folder, batch in fresh.items():
+        # A clip that never gets a proxy must not hold back the rest for good.
+        settled = max(at for _, at in batch) + 180
+        if not first and folder in waiting and time.time() < settled:
+            again.append(settled)
+            continue
+        known.update(rel for rel, _ in batch)
+        save_set(path, known)
+        if not first:
+            count = len(batch)
+            notify(f"{os.path.basename(folder)}: {count} new clip{'s are' if count > 1 else ' is'} ready to edit.")
+    if first:
+        save_set(path, known)
+    return again
+
+
+def status():
+    lines = ["The PC is connected." if reachable() else
+             "The PC cannot be reached. Clips already on this Mac still work, and FileFlow carries on when it is back."]
+    if not os.path.ismount(REMOTE):
+        lines.append(f"{os.path.basename(REMOTE)} is not connected.")
+    entries, stamps = parse(MANIFEST.read_bytes()) if MANIFEST.exists() else ({}, {})
+    done = {}
+    for folder, _, _, ready in clips(entries):
+        done.setdefault(folder, []).append(ready)
+    for folder in sorted(read_set(PINS)) + [k.rstrip("/") for k in KEEP]:
+        full = [r for r in stamps if r.startswith(folder + "/") and not is_proxy(r) and not r.endswith(".part")]
+        if not full:
+            continue
+        left = [r for r in full if not (os.path.isfile(CACHE / stamps[r] / r) or
+                                        os.path.isfile(f"{FARM}/{r}") and not os.path.islink(f"{FARM}/{r}"))]
+        text = f"{os.path.basename(folder)}: "
+        if folder in done:
+            text += f"{sum(done[folder])} of {len(done[folder])} clips ready to edit. "
+        text += f"{len(full) - len(left)} of {len(full)} full-size files on this Mac"
+        lines.append(text + (f", about {sum(entries[r] for r in left) / 1e9:.1f} GB to go." if left else "."))
+    stuck = [line.split("\t")[2] for line in sorted(read_set(PINS.with_name("failed.txt")))]
+    problems = warnings() + [f"Could not copy yet, will retry: {rel}" for rel in stuck if rel in entries]
+    try:
+        waiting = len(to_upload(entries, stamps))
+    except OSError:
+        waiting = 0
+    if waiting:
+        lines.append(f"{waiting} new file{'s' if waiting > 1 else ''} on this Mac still to upload.")
+    if len(problems) > 10:
+        problems[10:] = [f"And {len(problems) - 10} more, listed in {LOG}."]
+    return "\n\n".join(lines + problems)
 
 
 def set_link(node, target):
@@ -491,7 +805,8 @@ def settled_path():
 
 
 def state(manifest):
-    return hashlib.sha256(manifest + (PINS.read_bytes() if PINS.exists() else b"")).hexdigest()
+    settings = repr((LEVELS, MAPPINGS, KEEP)).encode()
+    return hashlib.sha256(manifest + settings + (PINS.read_bytes() if PINS.exists() else b"")).hexdigest()
 
 
 def needed():
@@ -525,7 +840,7 @@ def sync(feed):
     deadline = time.monotonic() + PASS
     manifest = MANIFEST.read_bytes()
     entries, stamps = parse(manifest)
-    pins = tuple(x.rstrip("/") + "/" for x in discover(entries) if x)
+    pins = tuple(x.rstrip("/") + "/" for x in discover(entries) if x) + KEEP
     pinned = {rel: CACHE / stamp / rel for rel, stamp in stamps.items()
               if rel.startswith(pins) and not is_proxy(rel) and not rel.endswith(".part")}
 
@@ -552,6 +867,9 @@ def sync(feed):
     missing = []
     for node in links:
         target = os.path.join(REMOTE, node)
+        own = os.path.join(FARM, node)
+        if os.path.isfile(own) and not os.path.islink(own):
+            continue  # made on this Mac; the upload step compares it with the PC
         if node in pinned:
             local = pinned[node]
             if local.is_file() and local.stat().st_size == entries[node]:
@@ -659,6 +977,33 @@ def sync(feed):
             for job in jobs:
                 job.cancel()
 
+    for size, rel in to_upload(entries, stamps):
+        halt = lambda: stop() or feed.paused and size >= SMALL
+        if busy or halt():
+            busy = True
+            break
+        seen = uploads()
+        try:
+            answer = transfer(lambda opts: upload(rel, halt, opts))
+        except (OSError, subprocess.SubprocessError) as e:
+            if not reachable():
+                raise Offline
+            info = Path(FARM, rel).lstat() if os.path.lexists(os.path.join(FARM, rel)) else None
+            if info is None:
+                continue  # removed or renamed meanwhile
+            tries = (seen.get(rel, {}).get("tries", 0) if seen.get(rel, {}).get("status") == "failed" else 0) + 1
+            why = (getattr(e, "stderr", None) or b"").decode(errors="replace").strip()[-200:]
+            answer = {"status": "failed", "size": info.st_size, "mtime": info.st_mtime_ns, "tries": tries, "why": why,
+                      "retry": time.time() + min(60 * 2**tries, 6 * 3600)}
+        if answer is None:
+            busy = True
+            break
+        if answer["status"] != "failed" or answer["tries"] == 1:
+            log(f"upload {answer['status']}: {rel} {answer.get('why', '')}".rstrip())
+        if answer["status"] == "refused":
+            answer["pc"] = None
+        uploads({**seen, rel: answer})
+
     # A Finder copy can appear on the PC before it is complete. Look at new project
     # originals twice, minutes apart: here, then at the file itself on the PC. The
     # manifest cannot be the second look, since the PC rewrites it only on a change.
@@ -668,7 +1013,7 @@ def sync(feed):
     previous = dict(line.rpartition("\t")[::2] for line in read_set(pending_path))
     pending = {}
     for r in missing:
-        if project(r) and not pinned[r].with_name(pinned[r].name + ".part").exists():
+        if (project(r) or r.startswith(KEEP)) and not pinned[r].with_name(pinned[r].name + ".part").exists():
             pending[r] = min(float(previous.get(key(r), now)), now)
     due = {r for r in pending if now - pending[r] >= SETTLE and not feed.paused}
     if due:
@@ -718,20 +1063,24 @@ def sync(feed):
 
     # os.walk checks whether each symlink points to a directory, causing SMB
     # round trips for originals. Inspect only the local side of each link.
+    # A folder made here may be spelled in another case or accent form than on the PC.
+    keep_links, keep_files = {fold(r) for r in links}, {fold(r) for r in entries}
     removed = 0
     folders = [FARM]
     while folders:
         with os.scandir(folders.pop()) as items:
             for item in items:
+                if item.name in ("CacheClip", ".gallery"):
+                    continue  # Resolve's own
                 rel = os.path.relpath(item.path, FARM)
                 if item.is_symlink():
-                    if rel in links:
+                    if fold(rel) in keep_links:
                         continue
                 elif item.is_dir(follow_symlinks=False):
                     folders.append(item.path)
                     continue
                 elif (not item.is_file(follow_symlinks=False) or not is_proxy(rel)
-                      or rel in entries or rel.endswith(".part")):
+                      or fold(rel) in keep_files or rel.endswith(".part")):
                     continue
                 os.unlink(item.path)
                 removed += 1
@@ -744,6 +1093,17 @@ def sync(feed):
     if busy:
         again.append(time.time() + (WAIT if feed.paused else 0))
     again += [pending[r] + SETTLE if pending[r] + SETTLE > now else time.time() + WAIT for r in unsettled]
+    if not feed.paused:  # a batch is complete once the PC has nothing left to copy or make
+        again += announce(entries)
+    if not resolve_open():  # it may be rewriting its settings
+        told, current_warnings = PINS.with_name("warned.txt"), set(warnings())
+        fresh = sorted(current_warnings - read_set(told))
+        for text in fresh:
+            log(text)
+        if fresh:
+            notify(fresh[0] if len(fresh) == 1 else f"{len(fresh)} things need attention. Open FileFlow and choose Status.")
+        if current_warnings != read_set(told):
+            save_set(told, current_warnings)
     save_set(settled_path(), {f"{state(manifest)} {min(again)}"})
     return busy or bool(unsettled)
 
@@ -768,7 +1128,7 @@ def run():
         only = lock("resolve-proxy-sync.run.lock", 0)
     except BlockingIOError:
         return
-    feed, busy = Feed(), False
+    feed, busy, scan = Feed(), False, 0
     with only:
         try:
             if not mount():
@@ -777,7 +1137,12 @@ def run():
             feed.take()
             # Each launch remounts a lost share, so leave when it is gone.
             while os.path.ismount(REMOTE):
-                if needed():
+                local = False
+                if time.monotonic() >= scan:
+                    scan = time.monotonic() + QUIET
+                    local = MANIFEST.exists() and any(size < SMALL or not feed.paused for size, _ in
+                                                      to_upload(*parse(MANIFEST.read_bytes())))
+                if local or needed():
                     with lock("resolve-proxy-sync.lock", float("inf")):
                         busy = sync(feed)
                 elif not busy and time.monotonic() >= feed.until:
@@ -806,6 +1171,9 @@ if __name__ == "__main__":
         known = read_set(PINS.with_name("projects.txt"))
         pins = read_set(PINS)
         print("\n".join(sorted(known & pins if sys.argv[1] == "--active" else known - pins)))
+        sys.exit()
+    if sys.argv[1:] == ["--status"]:
+        print(status())
         sys.exit()
     if os.path.islink(FARM):
         sys.exit("ResolveLocal is a link, not a folder. Nothing was changed.")

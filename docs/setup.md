@@ -27,7 +27,7 @@ You need a Windows PC with an NVIDIA GPU and a Mac. The examples use `D:\Media` 
 ## 3. Set up the Mac
 
 1. In Finder press ⌘K, open `smb://resolvemedia@<PC address>/ResolveMedia`, and save the password in the Keychain.
-2. Copy `mac/config.example.json` to `~/Library/Application Support/FileFlow/config.json` and fill it in. `project_levels` says how many folders deep a project sits inside a grouping folder.
+2. Copy `mac/config.example.json` to `~/Library/Application Support/FileFlow/config.json` and fill it in. `project_levels` says how many folders deep a project sits inside a grouping folder. `keep_local` lists top folders to keep in full on the Mac; it's optional.
 3. Run `zsh mac/install-app.sh`.
 
 ## 4. Join the folders in Resolve

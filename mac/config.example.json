@@ -7,5 +7,12 @@
   "project_levels": {
     "clients": 2,
     "personal": 1
+  },
+  "keep_local": [
+    "audio"
+  ],
+  "mappings": {
+    "~/ResolveLocal": "D:\\Media",
+    "~/ResolveLocal/projects": "/Volumes/ResolveMedia/projects"
   }
 }

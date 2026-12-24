@@ -86,7 +86,8 @@ def mac(files, pins=()):
         with patch.multiple(sync, FARM=str(m.farm), LOG=str(m.root / "log"), PINS=m.pins, CACHE=m.cache,
                             MANIFEST=m.root / "manifest.tsv", fetch=m.fetch, stream=m.stream, RESERVE=0,
                             lan=lambda: None, reachable=lambda ip=None: m.up, windows_hashes=m.hashes,
-                            windows_stable=m.stable, resolve_open=lambda: False), \
+                            windows_stable=m.stable, resolve_open=lambda: False,
+                            notify=lambda text: None, MAPPINGS={}), \
                 patch("os.path.ismount", return_value=True):
             yield m
 
@@ -444,7 +445,8 @@ class SyncTest(unittest.TestCase):
             command = ["/usr/bin/python3", "-I", sync.__file__]
             bad = [None, "{", "[]", {**good, "address": "nope"}, {**good, "root": "D:/a/../b"}, {**good, "root": "/x"},
                    {**good, "host": "-oProxyCommand=x"}, {**good, "share": "a/b"}, {**good, "user": 'a"b'},
-                   {**good, "project_levels": {"clients": "2"}},
+                   {**good, "project_levels": {"clients": "2"}}, {**good, "keep_local": ["../x"]},
+                   {**good, "mappings": ["x"]},
                    *({k: v for k, v in good.items() if k != gone} for gone in ("host", "address", "root", "share", "user"))]
             for value in bad:
                 if value is not None:
@@ -499,6 +501,340 @@ class SyncTest(unittest.TestCase):
             script = subprocess.run(["plutil", "-extract", "ProgramArguments.0", "raw",
                                      str(agents / "local.fileflow.sync.plist")], capture_output=True, text=True).stdout.strip()
             self.assertTrue(os.access(script, os.X_OK), script)
+
+
+@contextlib.contextmanager
+def shared(files=(), pins=()):
+    """Like mac(), with the real upload code talking to a folder that plays the PC."""
+    with mac({"readme.txt": (b"x", 1), **dict(files)}, pins) as m:
+        m.pc, m.notes = m.root / "pc", []
+        m.pc.mkdir()
+        local = lambda opts, command: ["/bin/sh", "-c", command.replace("python -I", "/usr/bin/python3 -I", 1)]
+        with patch.multiple(sync, PC=f"x:{m.pc}/", ssh=local, QUIET=0, notify=m.notes.append, MAPPINGS={}):
+            yield m
+
+
+def put(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def tree(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+class UploadTest(unittest.TestCase):
+    SONG = SHOOT + "/music/song [1].wav"
+
+    def test_new_file_reaches_the_pc_and_stays_here(self):
+        with shared({SHOOT + "/a.MP4": (b"clip", 1)}, [SHOOT]) as m:
+            song = put(m.farm / self.SONG, b"song")
+            os.utime(song, ns=(1600000000123456789, 1600000000123456789))
+            m.sync(121)
+            self.assertEqual(tree(m.pc), {self.SONG: b"song"})
+            self.assertEqual(os.stat(m.pc / self.SONG).st_mtime_ns, 1600000000123456789)
+            size, ticks = sync.uploads()[self.SONG]["pc"].split("\t")
+            self.assertEqual((size, ticks), ("4", str(16000000001234567 + 621355968000000000)))
+            m.files[self.SONG] = (b"song", int(ticks))  # now the PC lists it
+            with patch.object(sync, "upload", side_effect=AssertionError):
+                m.sync(300)
+            self.assertNotIn(self.SONG, m.sent)
+            self.assertFalse(song.is_symlink())
+            self.assertEqual(song.read_bytes(), b"song")
+            del m.files[self.SONG]  # deleted on the PC: neither sent back nor deleted here
+            with patch.object(sync, "upload", side_effect=AssertionError):
+                m.sync(301)
+            self.assertEqual(song.read_bytes(), b"song")
+
+    def test_an_existing_file_is_never_replaced(self):
+        with shared() as m:
+            put(m.pc / "s/same.wav", b"same")
+            put(m.pc / "s/other.wav", b"theirs")
+            put(m.farm / "s/same.wav", b"same")
+            put(m.farm / "s/other.wav", b"mine!!")
+            m.sync()
+            m.sync()
+            self.assertEqual(tree(m.pc), {"s/same.wav": b"same", "s/other.wav": b"theirs"})
+            self.assertEqual(tree(m.farm), {"s/same.wav": b"same", "s/other.wav": b"mine!!"})
+            self.assertEqual({r: u["status"] for r, u in sync.uploads().items()},
+                             {"s/same.wav": "done", "s/other.wav": "conflict"})
+            self.assertEqual(len(m.notes), 1)
+            self.assertIn("s/other.wav", m.notes[0])
+            # listed by the PC, the local version still stays
+            m.files["s/other.wav"] = (b"theirs", 9)
+            m.sync()
+            self.assertEqual((m.farm / "s/other.wav").read_bytes(), b"mine!!")
+            (m.pc / "s/other.wav").unlink()
+            del m.files["s/other.wav"]
+            m.sync()
+            self.assertEqual((m.pc / "s/other.wav").read_bytes(), b"mine!!")
+
+    def test_changed_after_upload_is_a_conflict_not_an_overwrite(self):
+        with shared() as m:
+            put(m.farm / "s/a.wav", b"one")
+            m.sync()
+            put(m.farm / "s/a.wav", b"two!")
+            m.sync()
+            self.assertEqual(tree(m.pc), {"s/a.wav": b"one"})
+            self.assertEqual(sync.uploads()["s/a.wav"]["status"], "conflict")
+
+    def test_only_finished_media_files_are_sent(self):
+        with shared() as m:
+            for name in ("s/Proxy/a.mov", "CacheClip/a.wav", "s/CacheClip/a.wav", ".gallery/a.png", "s/.a.wav",
+                         "s/a.wav.part", "s/a.wav.crdownload", "s/Project.db", "s/a.drp", "s/notes"):
+                put(m.farm / name, b"x")
+            put(m.farm / "s/placeholder.wav", b"")
+            outside = put(m.root / "elsewhere/a.wav", b"x")
+            (m.farm / "s/link.wav").symlink_to(outside)
+            (m.farm / "linked").symlink_to(outside.parent)
+            busy = open(put(m.farm / "s/busy.wav", b"x"), "ab")
+            self.assertEqual(sync.to_upload({}, {}), [])
+            busy.close()
+            with open(m.farm / "s/busy.wav", "rb"):  # playing it is fine
+                self.assertEqual(sync.to_upload({}, {}), [(1, "s/busy.wav")])
+            with patch.object(sync, "QUIET", 10):
+                self.assertEqual(sync.to_upload({}, {}), [])
+
+    def test_names_windows_cannot_store_are_reported_not_renamed(self):
+        names = ["s/a:b.wav", "s/what?.wav", 's/a"b.wav', "s/a|b.wav", "s/a\\b.wav", "s/CON.wav", "s/com1.x.wav",
+                 "end. /a.wav", "dot./a.wav"]
+        with shared() as m:
+            for name in names:
+                put(m.farm / name, b"x")
+            put(m.farm / "s/console.wav", b"x")
+            m.sync()
+            self.assertEqual(tree(m.pc), {"s/console.wav": b"x"})
+            self.assertEqual({r for r, u in sync.uploads().items() if u["status"] == "refused"}, set(names))
+            self.assertEqual(len(sync.warnings()), len(names))
+            with patch.object(sync, "upload", side_effect=AssertionError):
+                m.sync()
+            self.assertEqual(m.notes, [f"{len(names)} things need attention. Open FileFlow and choose Status."])
+            m.publish()
+            with patch.object(sync, "warnings", return_value=["w"] * 25):
+                self.assertIn("And 15 more", sync.status())
+
+    def test_receiver_stays_inside_the_media_folder(self):
+        with shared() as m:
+            (m.root / "outside").mkdir()
+            (m.pc / "s").symlink_to(m.root / "outside")
+            put(m.farm / "s/a.wav", b"x")
+            m.sync()
+            self.assertEqual(sync.uploads()["s/a.wav"]["status"], "refused")
+            put(m.root / "up.wav", b"x")
+            self.assertEqual(sync.upload("../up.wav", lambda: False, [])["status"], "refused")
+            self.assertEqual(tree(m.root / "outside"), {})
+
+    def test_case_and_accents_do_not_make_duplicates(self):
+        composed, split = "Caf\u00e9", "Cafe\u0301"
+        with shared() as m:
+            put(m.pc / f"Music/{composed}/Song.WAV", b"song")
+            put(m.farm / f"music/{split}/song.wav", b"song")
+            put(m.farm / f"music/{split}/new{split}.wav", b"new")
+            m.sync()
+            self.assertEqual({os.fsencode(n) for n in tree(m.pc)},
+                             {f"Music/{composed}/Song.WAV".encode(), f"Music/{composed}/new{composed}.wav".encode()})
+            self.assertEqual({u["status"] for u in sync.uploads().values()}, {"done"})
+            stamp = int(sync.uploads()[f"music/{split}/song.wav"]["pc"].split("\t")[1])
+            m.files[f"Music/{composed}/Song.WAV"] = (b"song", stamp)
+            with patch.object(sync, "upload", side_effect=AssertionError):
+                m.sync()
+
+    def test_paused_upload_resumes_and_a_damaged_one_starts_again(self):
+        data = os.urandom(300000)
+        with shared() as m:
+            put(m.farm / "s/a.wav", data)
+            calls = iter([False, False, True])
+            self.assertIsNone(sync.upload("s/a.wav", lambda: next(calls), []))
+            deadline = time.time() + 5
+            while not (parts := [p for p in tree(m.pc) if p.endswith(".part")]) and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(parts), 1)
+            part = m.pc / parts[0]
+            time.sleep(0.3)
+            self.assertEqual(part.read_bytes(), data[:len(part.read_bytes())])
+            self.assertFalse((m.pc / "s/a.wav").exists())
+            part.write_bytes(b"damaged")
+            m.sync()
+            self.assertEqual(tree(m.pc), {})
+            self.assertEqual(sync.uploads()["s/a.wav"]["status"], "failed")
+            part.write_bytes(data[:100000])
+            m.sync()  # resting after a failure
+            self.assertFalse((m.pc / "s/a.wav").exists())
+            m.sync(later=121)
+            self.assertEqual(tree(m.pc), {"s/a.wav": data})
+
+    def test_uploads_wait_for_a_card_copy_and_for_an_unreachable_pc(self):
+        with shared() as m:
+            put(m.farm / "s/small.wav", b"x")
+            m.feed.paused = True
+            m.sync()  # the PC calls our own uploads a copy, so small ones must not wait for it
+            self.assertEqual(tree(m.pc), {"s/small.wav": b"x"})
+            put(m.farm / "s/a.wav", b"large")
+            with patch.object(sync, "SMALL", 5):
+                self.assertTrue(m.sync())
+            self.assertNotIn("s/a.wav", tree(m.pc))
+            m.feed.paused, m.up = False, False
+            with patch.object(sync, "ssh", lambda opts, command: ["/usr/bin/false"]), self.assertRaises(sync.Offline):
+                m.sync()
+            self.assertNotIn("s/a.wav", {**tree(m.pc), **sync.uploads()})
+
+    def test_finish_clears_local_files_only_when_the_pc_has_them(self):
+        with shared({SHOOT + "/a.MP4": (b"clip", 1)}, [SHOOT]) as m, patch.object(sync, "require_closed"):
+            (m.root / "projects.txt").write_text(SHOOT + "\n")
+            song = put(m.farm / self.SONG, b"song")
+            with self.assertRaisesRegex(ValueError, "not reached the PC"):
+                sync.manage("--finish", SHOOT)
+            m.sync()
+            with patch.object(sync, "windows_hashes", lambda rels: {r: "different" for r in rels}), \
+                    self.assertRaises(ValueError):
+                sync.manage("--finish", SHOOT)
+            self.assertEqual(song.read_bytes(), b"song")
+            m.files[self.SONG] = (b"song", 5)
+            sync.manage("--finish", SHOOT)
+            self.assertEqual(os.readlink(song), f"{sync.REMOTE}/{self.SONG}")
+            self.assertEqual((m.pc / self.SONG).read_bytes(), b"song")
+
+
+    def test_a_file_that_grows_while_sent_never_gets_its_name(self):
+        for start in (b"small", os.urandom(300000)):
+            with self.subTest(len(start)), shared() as m:
+                song = put(m.farm / "s/a.wav", start)
+
+                def grow():
+                    with open(song, "ab") as f:
+                        f.write(b"more")
+                    return False
+
+                with self.assertRaises(OSError):
+                    sync.upload("s/a.wav", grow, [])
+                time.sleep(0.5)
+                self.assertFalse((m.pc / "s/a.wav").exists())
+                m.sync()
+                self.assertEqual(tree(m.pc), {"s/a.wav": song.read_bytes()})
+
+    def test_finish_notices_an_edit_during_the_check(self):
+        with shared({SHOOT + "/a.MP4": (b"clip", 1)}, [SHOOT]) as m, patch.object(sync, "require_closed"):
+            (m.root / "projects.txt").write_text(SHOOT + "\n")
+            song = put(m.farm / self.SONG, b"song")
+            m.sync()
+            cached = put(m.cached(SHOOT + "/a.MP4"), b"clip")
+            m.files[self.SONG] = (b"song", 5)
+
+            def edited(rels):
+                song.write_bytes(b"edited")
+                return m.hashes(rels)
+
+            with patch.object(sync, "windows_hashes", edited), self.assertRaisesRegex(ValueError, "changed"):
+                sync.manage("--finish", SHOOT)
+            self.assertEqual(song.read_bytes(), b"edited")
+            self.assertTrue(cached.exists())
+
+    def test_folder_spelled_differently_here_keeps_its_links_and_proxies(self):
+        for ours, theirs in (("music", "Music"), ("Cafe\u0301", "Caf\u00e9")):
+            other, proxy, song = (f"{SHOOT}/{theirs}/{n}" for n in ("other.wav", "Proxy/x.mov", "song.wav"))
+            with self.subTest(theirs), shared({other: (b"o", 1), proxy: (b"p", 1)}, [SHOOT]) as m, \
+                    patch.object(sync, "require_closed"):
+                (m.root / "projects.txt").write_text(SHOOT + "\n")
+                put(m.farm / SHOOT / ours / "song.wav", b"song")
+                (m.pc / SHOOT / theirs).mkdir(parents=True)
+                for later in (0, 121, 122):
+                    m.sync(later)
+                    self.assertTrue((m.farm / other).is_symlink(), later)
+                    self.assertEqual((m.farm / proxy).read_bytes(), b"p")
+                self.assertEqual(m.sent, [])
+                m.files[song] = (b"song", 5)
+                sync.manage("--finish", SHOOT)
+                m.sync(123)
+                self.assertEqual(os.readlink(m.farm / song), f"{sync.REMOTE}/{song}")
+                self.assertTrue((m.farm / other).is_symlink())
+                self.assertEqual((m.farm / proxy).read_bytes(), b"p")
+
+    def test_changed_settings_apply_at_once(self):
+        with shared() as m:
+            m.sync()
+            self.assertFalse(sync.needed())
+            with patch.object(sync, "KEEP", ("audio/",)):
+                self.assertTrue(sync.needed())
+
+
+class AppTest(unittest.TestCase):
+    def test_mapping_rows_must_be_in_both_files(self):
+        rows = {"/m/Local": "D:\\media", "/m/Local/projects": "/Volumes/Media/projects"}
+        dat = "".join(f"Site.1.FS.{n}.Root = {a}\nSite.1.FS.{n}.MappedRoot = {b}\n"
+                      for n, (a, b) in enumerate([("/x", ""), *rows.items()], 1))
+        hidden = "".join(f"IoFsMount_{n} = {a}\nIoFsMappedMount_{n} = {b}\n"
+                         for n, (a, b) in enumerate([("/x", ""), *rows.items()], 1))
+        with tempfile.TemporaryDirectory() as root, patch.multiple(sync, PREFS=Path(root), MAPPINGS=rows):
+            self.assertEqual(len(sync.mapping_problems()), 4)
+            Path(root, "config.dat").write_text(dat)
+            Path(root, ".config.data").write_text(hidden)
+            self.assertEqual(sync.mapping_problems(), [])
+            Path(root, ".config.data").write_text(hidden.replace("IoFsMappedMount_3 = /Volumes/Media/projects", ""))
+            self.assertEqual(len(sync.mapping_problems()), 1)
+            Path(root, "config.dat").write_text(dat.replace("D:\\media", ""))
+            self.assertEqual(len(sync.mapping_problems()), 2)
+
+    def test_one_notification_per_batch_from_files_in_place(self):
+        clip = lambda n: (f"{SHOOT}/{n}.MP4", (b"clip", 1))
+        proxy = lambda n: (f"{SHOOT}/Proxy/{n}.mov", (b"proxy", 1))
+        with shared([clip("old"), proxy("old")]) as m:
+            m.sync()
+            self.assertEqual(m.notes, [])  # what was there before FileFlow is not news
+            m.files.update([clip("a"), clip("b"), proxy("a")])
+            m.sync()
+            self.assertEqual(m.notes, [])
+            m.files.update([proxy("b")])
+            m.bad[proxy("b")[0]] = FAIL
+            m.sync()
+            self.assertEqual(m.notes, [])  # listed, but not on this Mac
+            m.bad.clear()
+            m.feed.paused = True
+            m.sync(121)
+            self.assertEqual(m.notes, [])  # the card is still copying
+            m.feed.paused = False
+            m.sync(122)
+            self.assertEqual(m.notes, ["Shoot 1: 2 new clips are ready to edit."])
+            m.sync(123)
+            m.files.update([clip("c"), clip("bad"), proxy("c")])
+            m.sync(124)
+            self.assertEqual(len(m.notes), 1)
+            m.sync(124 + 181)  # one clip never gets a proxy
+            self.assertEqual(m.notes[1:], ["Shoot 1: 1 new clip is ready to edit."])
+
+    def test_a_broken_notification_changes_nothing(self):
+        for error in (OSError(), subprocess.TimeoutExpired("osascript", 10)):
+            with patch.object(sync.subprocess, "run", side_effect=error):
+                sync.notify("x")
+
+    def test_status_counts_files_in_place(self):
+        files = {f"{SHOOT}/a.MP4": (b"x" * 10, 1), f"{SHOOT}/b.MP4": (b"x" * 10, 1), f"{SHOOT}/Proxy/a.mov": (b"p", 1),
+                 f"{SHOOT}/Proxy/b.mov": (b"p", 1)}
+        with shared(files, [SHOOT]) as m:
+            m.bad = {f"{SHOOT}/Proxy/b.mov": FAIL, f"{SHOOT}/b.MP4": FAIL}
+            m.sync(-300)
+            m.sync(-100)
+            put(m.farm / "s/a:b.wav", b"x")
+            m.publish()
+            text = sync.status()
+            self.assertIn("The PC is connected.", text)
+            self.assertIn("Shoot 1: 1 of 2 clips ready to edit. 1 of 2 full-size files", text)
+            self.assertIn(f"will retry: {SHOOT}/b.MP4", text)
+            self.assertIn("1 new file on this Mac still to upload", text)
+            m.up = False
+            self.assertIn("cannot be reached", sync.status())
+
+    def test_audio_library_is_kept_here_and_still_uploads(self):
+        with shared({"audio/a.wav": (b"a", 1), "other/b.wav": (b"b", 1)}) as m, patch.object(sync, "KEEP", ("audio/",)):
+            (m.farm / "audio").symlink_to("/Volumes/Media/audio")
+            m.sync()
+            self.assertEqual(m.sent, [])  # new files wait for their second look
+            m.sync(121)
+            self.assertEqual((m.farm / "audio/a.wav").read_bytes(), b"a")
+            self.assertTrue((m.farm / "other").is_symlink())
+            put(m.farm / "audio/new.wav", b"new")
+            m.sync()
+            self.assertEqual(tree(m.pc), {"audio/new.wav": b"new"})
 
 
 real = sync.ThreadPoolExecutor

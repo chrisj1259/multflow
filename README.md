@@ -22,6 +22,8 @@ Your media stays on your own machines, and it works with the free version of Res
 - **Automatic proxies.** The desktop spots new clips within seconds, waits until each copy is complete, and makes a 1080p proxy beside it. Resolve links it on its own.
 - **Local playback.** The laptop downloads each proxy as it finishes, so editing doesn't stream over Wi-Fi.
 - **No relinking.** Both computers share one folder layout, joined by Resolve's own Mapped Mounts.
+- **Music and effects too.** Save a sound in the shared folder on the laptop and it uploads to the desktop, checked byte for byte.
+- **Status at a glance.** The FileFlow app says what's ready and what's left, and warns if a folder mapping disappears.
 - **Full-size files when there's time.** Originals of active shoots download after proxies, pause while a card is copying, slow down while Resolve is open, and resume after a dropped connection.
 - **Safe cleanup.** Finishing a project checks every file against the desktop with SHA-256 before freeing space on the laptop. FileFlow never deletes footage on the desktop.
 

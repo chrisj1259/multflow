@@ -1,7 +1,13 @@
 on run
     set tool to "/usr/bin/python3 -I ~/.local/bin/resolve-proxy-sync.py "
     try
-        set mode to button returned of (display dialog "Finish a project to free space on this Mac. Choose Cache Project to bring back full-resolution copies for revisions." buttons {"Cancel", "Cache Project", "Finish Project"} default button "Cache Project" with title "FileFlow")
+        set picked to choose from list {"Status", "Cache Project", "Finish Project"} with title "FileFlow" with prompt "Status shows what is ready. Cache Project brings full-size files to this Mac. Finish Project frees their space." default items {"Status"} OK button name "Continue"
+        if picked is false then return
+        set mode to item 1 of picked
+        if mode is "Status" then
+            display dialog (do shell script tool & "--status") buttons {"OK"} default button "OK" with title "FileFlow"
+            return
+        end if
         if mode is "Finish Project" then
             set flag to "--active"
         else
