@@ -768,7 +768,8 @@ def status():
         if not full:
             continue
         left = [r for r in full if not (os.path.isfile(CACHE / stamps[r] / r) or
-                                        os.path.isfile(f"{FARM}/{r}") and not os.path.islink(f"{FARM}/{r}"))]
+                                        os.path.isfile(f"{FARM}/{r}") and
+                                        os.path.realpath(f"{FARM}/{r}").startswith(os.path.realpath(FARM) + "/"))]
         text = f"{os.path.basename(folder)}: "
         if folder in done:
             text += f"{sum(done[folder])} of {len(done[folder])} clips ready to edit. "
@@ -1135,8 +1136,9 @@ def run():
                 return
             feed.ask(0)
             feed.take()
-            # Each launch remounts a lost share, so leave when it is gone.
-            while os.path.ismount(REMOTE):
+            # Each launch remounts a lost share and reads the settings, so leave when either changes.
+            settings = CONFIG.stat().st_mtime_ns if CONFIG.exists() else 0
+            while os.path.ismount(REMOTE) and settings == (CONFIG.stat().st_mtime_ns if CONFIG.exists() else 0):
                 local = False
                 if time.monotonic() >= scan:
                     scan = time.monotonic() + QUIET

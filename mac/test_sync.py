@@ -614,6 +614,39 @@ class UploadTest(unittest.TestCase):
             with patch.object(sync, "warnings", return_value=["w"] * 25):
                 self.assertIn("And 15 more", sync.status())
 
+    def test_status_ignores_files_seen_through_a_linked_folder(self):
+        with mac({"audio/a.wav": (b"s", 1)}) as m, patch.object(sync, "KEEP", ("audio/",)):
+            (m.root / "share").mkdir()
+            (m.root / "share/a.wav").write_bytes(b"s")
+            (m.farm / "audio").symlink_to(m.root / "share")
+            m.publish()
+            self.assertIn("audio: 0 of 1 full-size files", sync.status())
+            (m.farm / "audio").unlink()
+            (m.farm / "audio").mkdir()
+            (m.farm / "audio/a.wav").write_bytes(b"s")
+            self.assertIn("audio: 1 of 1 full-size files", sync.status())
+
+    def test_changed_settings_end_a_run(self):
+        with mac({}) as m:
+            config, polls = m.root / "config.json", []
+            config.write_text("{}")
+
+            class Feed:
+                until, paused = float("inf"), False
+                ask = lambda self, seconds: None
+                take = close = lambda self: None
+
+                def poll(self):
+                    polls.append(1)
+                    if len(polls) > 3:
+                        raise AssertionError("still running")
+                    os.utime(config, ns=(1, 1))
+
+            with patch.object(sync, "Feed", Feed), patch.object(sync, "CONFIG", config), \
+                    patch.object(sync, "needed", return_value=False):
+                sync.run()
+            self.assertEqual(len(polls), 1)
+
     def test_receiver_stays_inside_the_media_folder(self):
         with shared() as m:
             (m.root / "outside").mkdir()
