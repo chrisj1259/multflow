@@ -1,0 +1,15 @@
+{
+  "mediaRoot": "D:\\Media",
+  "videoFolder": "D:\\Media\\projects\\video",
+  "backupFolders": [
+    "C:\\Users\\you\\Documents\\Resolve Project Backups",
+    "D:\\Media\\.resolve-backups\\mac"
+  ],
+  "stateFolder": "D:\\FileFlow\\state",
+  "toolsFolder": "",
+  "movedFolder": { "from": "D:\\Media\\old-projects", "to": "D:\\Media\\projects\\video" },
+  "mappings": {
+    "D:\\Media": "/Users/you/ResolveLocal",
+    "D:\\Media\\projects": "/Volumes/ResolveMedia/projects"
+  }
+}

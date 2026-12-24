@@ -1,0 +1,27 @@
+# How it works
+
+## On the PC
+
+A scheduled task starts `proxyjob.ps1` every minute, and each run repeats its scan every 7 seconds.
+
+- A clip is ready when two scans agree on its size and time and nothing has it open for writing.
+- Proxies are 1080p H.264 with a short GOP. They keep the source's timecode, color range and audio, and are written as `.part`, then renamed.
+- After encoding, the job checks the duration, and checks that the source didn't change meanwhile.
+- A broken clip gets three spaced tries, then waits until the file changes.
+- `.manifest.tsv` lists every file. `.activity` tells the Mac when a copy is running.
+
+## On the Mac
+
+A LaunchAgent runs `resolve-proxy-sync.py`, which asks the PC to answer when something changes.
+
+- `~/ResolveLocal` mirrors the media folder. Proxies are real local files. Other files link to the share or to a local cache.
+- It connects directly on the same network and falls back to the private network elsewhere. Host keys are always checked.
+- A resumed file must match the PC's SHA-256 before it is used.
+
+## What we learned about Resolve 21
+
+- Proxies in a `Proxy` folder beside the source link by themselves, even for clips already in a project.
+- The PXY badge doesn't tell you *where* a proxy plays from. Check with `lsof` if playback feels slow.
+- Mapped mounts are stored twice: in `config.dat` and in the hidden `.config.data`. Saving preferences rebuilds the first from the second, so a hand edit to only `config.dat` disappears.
+- Timeline backups are an 8-byte header plus zstd-compressed data with plain-text paths. `tools/decode-timeline-backup.py` reads them.
+- External scripting needs Resolve Studio.

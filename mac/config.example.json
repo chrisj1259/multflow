@@ -1,0 +1,11 @@
+{
+  "host": "editpc",
+  "address": "100.64.0.10",
+  "root": "D:/Media",
+  "share": "ResolveMedia",
+  "user": "resolvemedia",
+  "project_levels": {
+    "clients": 2,
+    "personal": 1
+  }
+}
