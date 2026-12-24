@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.png" width="112" alt="FileFlow logo: two overlapping play buttons">
+
 # FileFlow
 
 **One DaVinci Resolve project. Two computers. Nothing to relink.**

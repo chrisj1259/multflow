@@ -19,6 +19,11 @@ mkdir -p "$HOME/Applications" "$bin" "$agents" "$backup"
 new="$(mktemp -d)"
 osacompile -o "$new/FileFlow.app" FileFlow.applescript
 plutil -replace CFBundleIdentifier -string local.fileflow.app "$new/FileFlow.app/Contents/Info.plist"
+# Our icon. Assets.car holds the default script icon and would win over it.
+cp FileFlow.icns "$new/FileFlow.app/Contents/Resources/applet.icns"
+rm -f "$new/FileFlow.app/Contents/Resources/Assets.car"
+plutil -remove CFBundleIconName "$new/FileFlow.app/Contents/Info.plist" 2>/dev/null || true
+plutil -replace LSUIElement -bool true "$new/FileFlow.app/Contents/Info.plist"   # no Dock icon for a notification
 codesign --force --sign - "$new/FileFlow.app"
 codesign --verify "$new/FileFlow.app"
 cp "$label.plist" "$new/"

@@ -711,9 +711,9 @@ def warnings():
 def notify(text):
     # Never worth failing or delaying a sync for.
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run(["/usr/bin/osascript", "-e", "on run argv", "-e",
-                        'display notification (item 1 of argv) with title "FileFlow"', "-e", "end run", text],
-                       capture_output=True, timeout=10)
+        # The app shows it, so it carries FileFlow's name and icon instead of Script Editor's.
+        subprocess.run(["/usr/bin/open", "-gjn", "--env", "FILEFLOW_NOTE=" + text,
+                        str(Path.home() / "Applications/FileFlow.app")], capture_output=True, timeout=10)
 
 
 def clips(entries):
