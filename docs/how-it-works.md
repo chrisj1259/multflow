@@ -16,6 +16,7 @@ A LaunchAgent runs `resolve-proxy-sync.py`, which asks the PC to answer when som
 
 - `~/ResolveLocal` mirrors the media folder. Proxies are real local files. Other files link to the share or to a local cache.
 - It connects directly on the same network and falls back to the private network elsewhere. Host keys are always checked.
+- The share itself uses the direct route at home when the PC allows it. FileFlow never switches it while Resolve is open or a file is in use, unless the connection is already dead.
 - A resumed file must match the PC's SHA-256 before it is used.
 
 ## What we learned about Resolve 21

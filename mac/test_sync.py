@@ -87,7 +87,8 @@ def mac(files, pins=()):
                             MANIFEST=m.root / "manifest.tsv", fetch=m.fetch, stream=m.stream, RESERVE=0,
                             lan=lambda: None, reachable=lambda ip=None: m.up, windows_hashes=m.hashes,
                             windows_stable=m.stable, resolve_open=lambda: False,
-                            notify=lambda text: None, MAPPINGS={}), \
+                            notify=lambda text: None, MAPPINGS={}, mount=lambda: True,
+                            server=lambda: "100.64.0.10"), \
                 patch("os.path.ismount", return_value=True):
             yield m
 
@@ -625,6 +626,50 @@ class UploadTest(unittest.TestCase):
             (m.farm / "audio").mkdir()
             (m.farm / "audio/a.wav").write_bytes(b"s")
             self.assertIn("audio: 1 of 1 full-size files", sync.status())
+
+    def test_share_uses_the_direct_route_at_home_and_never_breaks_a_copy(self):
+        home, away = "192.168.1.9", "100.64.0.10"
+
+        def go(now, lan, up, busy=False, resolve=False, refuse=()):
+            state, did = {"at": now}, []
+
+            def run(cmd, **_):
+                if "diskutil" in cmd[0]:
+                    did.append("force" if "force" in cmd else "umount")
+                    if busy and "force" not in cmd:
+                        return subprocess.CompletedProcess(cmd, 1)
+                    state["at"] = None
+                elif "osascript" in cmd[0]:
+                    address = cmd[-1].partition("@")[2].partition("/")[0]
+                    did.append(address)
+                    if address not in refuse:
+                        state["at"] = address
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.multiple(sync, server=lambda: state["at"], lan=lambda: lan, resolve_open=lambda: resolve,
+                                sharing=lambda a, tries=1: a in up, SMB=f"smb://u@{away}/Media"), \
+                    patch.object(sync.subprocess, "run", run):
+                return sync.mount(), state["at"], did
+
+        both = (home, away)
+        self.assertEqual(go(None, home, both), (True, home, [home]))
+        self.assertEqual(go(None, None, both), (True, away, [away]))
+        self.assertEqual(go(None, home, both, refuse=[home]), (True, away, [home, away]))
+        self.assertEqual(go(None, None, ()), (False, None, []))
+        self.assertEqual(go(home, None, both), (True, home, []))  # Tailscale has no news, the share works
+        self.assertEqual(go(home, None, (away,), resolve=True), (True, away, ["force", away]))
+        self.assertEqual(go(away, home, both), (True, home, ["umount", home]))
+        self.assertEqual(go(away, home, both, busy=True), (True, away, ["umount"]))
+        self.assertEqual(go(away, home, both, resolve=True), (True, away, []))
+        self.assertEqual(go(away, home, (away,)), (True, away, []))
+
+    def test_server_reads_the_mount_table(self):
+        table = ("//u@100.64.0.10/Media on /Volumes/Media-1 (smbfs)\n"
+                 "//u@192.168.1.9/Media on /Volumes/Media (smbfs, nodev)\n")
+        with patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, table)):
+            self.assertEqual(sync.server(), "192.168.1.9")
+            with patch.object(sync, "REMOTE", "/Volumes/Other"):
+                self.assertIsNone(sync.server())
 
     def test_changed_settings_end_a_run(self):
         with mac({}) as m:

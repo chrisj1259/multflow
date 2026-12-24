@@ -20,7 +20,13 @@ You need a Windows PC with an NVIDIA GPU and a Mac. The examples use `D:\Media` 
    New-NetFirewallRule -DisplayName "ResolveMedia SMB" -Direction Inbound -Protocol TCP -LocalPort 445 -RemoteAddress 100.64.0.0/10 -InterfaceAlias Tailscale -Action Allow
    ```
 
-   Turn off any wider SMB rule you don't need.
+   Optional, for faster card copies at home: allow the Mac's own address on your home network too. Reserve that address in your router, so it doesn't change.
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "FileFlow SMB (home, Mac only)" -Direction Inbound -Protocol TCP -LocalPort 445 -RemoteAddress <Mac address> -InterfaceAlias Wi-Fi -Action Allow
+   ```
+
+   Then turn off any wider SMB rule. Windows may have its own that allows every device on a private network.
 5. Create an empty file named `watch-video` in the state folder. The first scan records existing clips and makes no proxies for them.
 6. Start the job: `powershell -ExecutionPolicy Bypass -File setup\register-proxy-task.ps1`
 

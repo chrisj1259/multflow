@@ -74,15 +74,44 @@ def configure():
     SMB = f"smb://{urllib.parse.quote(c['user'])}@{address}/{urllib.parse.quote(c['share'])}"
 
 
+def server():
+    """Address the share is mounted from, or None. Asks the mount table, since touching a dead share can hang."""
+    table = subprocess.run(["/sbin/mount"], capture_output=True, text=True).stdout
+    found = re.search(rf"^//(?:[^@/]*@)?([^/]+)/.* on {re.escape(REMOTE)} \(", table, re.M)
+    return found and found.group(1)
+
+
+def sharing(address, tries=1):
+    return any(subprocess.run(["/usr/bin/nc", "-z", "-G", "3", address, "445"], capture_output=True).returncode == 0
+               for _ in range(tries))
+
+
 def mount():
-    """Connect the share with the password from the login Keychain. False while the PC is away."""
-    if os.path.ismount(REMOTE):
-        return True
-    if subprocess.run(["/usr/bin/nc", "-z", "-G", "3", ADDRESS, "445"], capture_output=True).returncode:
-        return False
-    subprocess.run(["/usr/bin/osascript", "-e", "on run argv", "-e", "mount volume (item 1 of argv)", "-e", "end run",
-                    SMB], capture_output=True)
-    return os.path.ismount(REMOTE)
+    """Connect the share with the password from the login Keychain, directly at home and by Tailscale elsewhere.
+    False while the PC is away."""
+    now = server()
+    if now and now != ADDRESS:
+        if sharing(now, tries=3):
+            return True
+        # We left home, so this connection is dead. Without force the unmount would wait for the PC.
+        subprocess.run(["/usr/sbin/diskutil", "unmount", "force", REMOTE], capture_output=True)
+        now = None
+    ip = lan()
+    direct = ip if ip and sharing(ip) else None
+    if now:
+        # diskutil, since macOS denies umount to background jobs. It refuses while a copy or another program has a file open, and Resolve is never interrupted.
+        if not direct or resolve_open() or subprocess.run(
+                ["/usr/sbin/diskutil", "unmount", REMOTE], capture_output=True).returncode:
+            return True
+    for address in filter(None, (direct, ADDRESS)):
+        if address == direct or sharing(address):
+            with contextlib.suppress(subprocess.TimeoutExpired):  # a password question nobody answers
+                subprocess.run(["/usr/bin/osascript", "-e", "on run argv", "-e", "mount volume (item 1 of argv)",
+                                "-e", "end run", SMB.replace("@" + ADDRESS + "/", "@" + address + "/")],
+                               capture_output=True, timeout=60)
+            if server():
+                return True
+    return False
 
 
 def options(ip=None):
@@ -1138,9 +1167,11 @@ def run():
             feed.take()
             # Each launch remounts a lost share and reads the settings, so leave when either changes.
             settings = CONFIG.stat().st_mtime_ns if CONFIG.exists() else 0
-            while os.path.ismount(REMOTE) and settings == (CONFIG.stat().st_mtime_ns if CONFIG.exists() else 0):
+            while settings == (CONFIG.stat().st_mtime_ns if CONFIG.exists() else 0):
                 local = False
                 if time.monotonic() >= scan:
+                    if not server():
+                        break
                     scan = time.monotonic() + QUIET
                     local = MANIFEST.exists() and any(size < SMALL or not feed.paused for size, _ in
                                                       to_upload(*parse(MANIFEST.read_bytes())))
