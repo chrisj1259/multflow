@@ -63,8 +63,6 @@ multflow starts when you sign in. Its background sync, the task `multflow sync`,
 
 multflow looks for a new version every 12 hours. Updates are signed, and install by themselves when multflow is idle. Turn this off in **Settings → General** or in the icon's menu. **Check for updates** is in both.
 
-While the GitHub repository is private, the updater needs [GitHub CLI](https://cli.github.com) signed in on this PC (`gh auth login`).
-
 ## 3. Join the folders in Resolve
 
 On **both** computers open **Preferences → System → Media Storage**, add the location, and set **Mapped Mount**. Replace the rows that point to a Mac.

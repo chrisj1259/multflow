@@ -8,7 +8,7 @@ $editor = Split-Path $PSScriptRoot
 $repo = Split-Path $editor
 $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 if (-not (Test-Path -LiteralPath $iscc)) { throw "Inno Setup 6 is not installed." }
-# beside the output, not in %TEMP%: that can be a short CHRIS~1 path, which the app build's cleanup cannot remove
+# beside the output, not in %TEMP%: that can be a short path such as EDITOR~1, which the app build's cleanup cannot remove
 $stage = Join-Path $Out ("stage-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
