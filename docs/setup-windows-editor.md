@@ -4,6 +4,8 @@
 
 This page replaces section 3 of the [normal setup](setup.md) and tells you what changes in section 4. The examples use `D:\Media` on the storage computer and `C:\Users\you\ResolveLocal` on this PC. **Back up your Resolve preferences and project library first.**
 
+<img src="windows-panel.png" width="320" alt="The multflow panel on Windows: two camera cards and the projects on this PC">
+
 ## What works
 
 - multflow sits in the notification area. Its icon opens a panel, and **Projects**, **Import** and **Settings** work like on the Mac.

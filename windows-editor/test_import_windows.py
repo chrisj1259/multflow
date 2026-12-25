@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,10 +28,19 @@ card = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(card)
 sync, media = card.sync, os.environ["MF_MEDIA"]
 assert sync.FARM.startswith(os.environ["USERPROFILE"]) and str(sync.CONFIG).startswith(os.environ["LOCALAPPDATA"])
-share = "\\\\localhost\\" + media[0] + "$" + media[2:]
+share = os.environ.get("MF_SHARE") or "\\\\localhost\\" + media[0] + "$" + media[2:]
 card.volumes = lambda: json.loads(os.environ["MF_CARDS"])
 card.unc = lambda q: share
-card.kickstart = lambda: None
+card.kickstart = lambda: open(os.environ["MF_KICKED"], "a").write("asked\n")
+if os.environ.get("MF_GATE"):  # hold the copy at its first progress line, so a cancel surely arrives in the middle
+    emit, held = card.emit, []
+    def gated(answer):
+        emit(answer)
+        if "done" in answer and not held:
+            held.append(True)
+            for _ in range(200):
+                time.sleep(0.1)
+    card.emit = gated
 
 def local(command):
     script = re.search(r"b64decode\('(.*)'\)", command)
@@ -104,9 +114,13 @@ class WindowsImportTest(unittest.TestCase):
                  for p in sorted(self.media.rglob("*")) if p.is_file() and not p.name.startswith(".")]
         (self.media / ".manifest.tsv").write_text("".join(x + "\n" for x in lines), encoding="utf-8", newline="\n")
 
-    def start(self, *args):
+    def card_state(self):
+        return {p.relative_to(self.card).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns)
+                for p in self.card.rglob("*") if p.is_file()}
+
+    def start(self, *args, **extra):
         env = {**os.environ, **ENV, "MF_SCRIPT": str(SCRIPT), "MF_MEDIA": str(self.media),
-               "MF_CARDS": json.dumps([str(self.card)])}
+               "MF_CARDS": json.dumps([str(self.card)]), "MF_KICKED": str(self.media.parent / "kicked"), **extra}
         return subprocess.Popen([sys.executable, "-I", "-X", "utf8", str(SAFE / "driver.py"), *args], env=env,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 encoding="utf-8")
@@ -136,6 +150,9 @@ class WindowsImportTest(unittest.TestCase):
                          [(n, True) for n in ("reach", "login", "tools", "folder", "share", "proxies")], steps)
         self.assertFalse(sync.CONFIG.exists())
         self.assertEqual(self.ok("--connect", send=self.form), [{"ok": True}])
+        self.assertEqual((self.media.parent / "kicked").read_text(), "asked\n")  # the first file list is asked for
+        self.assertTrue((self.app / "fresh.txt").exists())
+        self.assertEqual(card.unc(self.form), "\\\\localhost\\ResolveMedia")
         saved = json.loads(sync.CONFIG.read_text(encoding="utf-8"))
         self.assertEqual(saved["mappings"], {"~/ResolveLocal": self.form["root"].replace("/", "\\")})
         self.assertTrue(self.ok("--connection")[0]["configured"])
@@ -148,6 +165,8 @@ class WindowsImportTest(unittest.TestCase):
         mark = {"projects": ["projects/video/clients/Harbor detail"], "confirmed": ["projects/video/clients"]}
         self.assertEqual(self.ok("--mark-projects", send=mark), [{"ok": True}])
         self.assertEqual(self.ok("--folders")[0]["folders"], [])
+        chosen = json.loads(sync.CONFIG.read_text(encoding="utf-8-sig"))
+        self.assertEqual((chosen["projects"], chosen["confirmed"]), (mark["projects"], mark["confirmed"]))
 
     def test_import_then_again_then_upload(self):
         self.connected()
@@ -157,7 +176,7 @@ class WindowsImportTest(unittest.TestCase):
         cards = self.ok("--cards")[0]
         self.assertEqual((cards["cards"][0]["count"], cards["cards"][0]["new_count"], cards["share"]),
                          (1, 1, self.media.name))
-        request = self.request()
+        request, untouched = self.request(), self.card_state()
         out = self.ok("--import", send=request)
         self.assertEqual((out[-1]["copied"], out[-1]["skipped"]), (1, 0), out)
         self.assertEqual(out[0]["file"], CLIP)
@@ -167,6 +186,7 @@ class WindowsImportTest(unittest.TestCase):
         again = self.ok("--import", send=request)[-1]
         self.assertEqual((again["copied"], again["skipped"]), (0, 1))
         self.assertEqual(self.ok("--cards")[0]["cards"][0]["new_count"], 0)
+        self.assertEqual(self.card_state(), untouched)  # bytes and times
         self.assertEqual(self.ok("--upload"), [{"files": 1, "bytes": len(data)}])
         self.ok("SYNC")
         self.assertEqual((self.media / rel).read_bytes(), data)
@@ -188,51 +208,85 @@ class WindowsImportTest(unittest.TestCase):
         (self.farm / "projects/video").mkdir(parents=True)
         os.symlink(str(shoot), self.farm / PROJECT, target_is_directory=True)
         put(self.card / "DCIM/100MSDCF/new.MP4", b"n" * 50)
-        self.assertEqual(self.ok("--import", send=self.request())[-1]["copied"], 1)
-        farm = self.farm / PROJECT
+        # With the share away Windows cannot look at what a link leads to, so the import has to say folder or file.
+        away = "\\\\localhost\\no-such-share-here"
+        request = self.request()
+        with self.start("--import", MF_SHARE=away) as p:
+            out, err = p.communicate(json.dumps(request) + "\n", 90)
+        self.assertEqual(p.returncode, 0, err)
+        farm, links = self.farm / PROJECT, (("audio", True), ("camfootage/takes", True), ("camfootage/old.MP4", False))
         self.assertFalse((farm / "camfootage").is_symlink())
         self.assertFalse((farm / "camfootage/new.MP4").is_symlink())
+        for rel, folder in links:
+            self.assertEqual(bool(os.lstat(farm / rel).st_file_attributes & 0x10), folder, rel)  # the link's kind
+            target = os.readlink(farm / rel).replace("\\\\?\\UNC\\", "\\\\")
+            self.assertEqual(os.path.normcase(target), os.path.normcase(os.path.join(away, PROJECT, rel)))
+        self.assertFalse((shoot / "camfootage/new.MP4").exists())  # only the sync sends it
 
         def intact():
             for rel, data in old.items():
                 self.assertEqual((farm / rel).read_bytes(), data, rel)
                 self.assertEqual((shoot / rel).read_bytes(), data, rel)
-            for rel, folder in (("audio", True), ("camfootage/takes", True), ("camfootage/old.MP4", False)):
+            for rel, folder in links:
                 self.assertTrue((farm / rel).is_symlink(), rel)
-                self.assertEqual(os.path.isdir(farm / rel), folder, rel)
-                self.assertEqual(bool(os.lstat(farm / rel).st_file_attributes & 0x10), folder, rel)  # the link's kind
+                self.assertEqual(bool(os.lstat(farm / rel).st_file_attributes & 0x10), folder, rel)
 
-        intact()
         (self.app / "pins.txt").unlink()  # or the pass would start caching the shoot
-        self.ok("SYNC")
+        self.ok("SYNC")  # the share is back
         self.assertEqual((shoot / "camfootage/new.MP4").read_bytes(), b"n" * 50)
         intact()
 
     def test_cancel_leaves_no_half_file(self):
         self.connected()
-        clip = put(self.card / "DCIM/100MSDCF" / CLIP, b"")
-        with open(clip, "r+b") as f:
-            f.truncate(600 << 20)
-        request = self.request()
-        with self.start("--import") as p:
-            p.stdin.write(json.dumps(request) + "\n")
-            p.stdin.flush()
-            first = json.loads(p.stdout.readline())
-            p.stdin.write("cancel\n")
-            p.stdin.flush()
-            self.assertEqual(p.wait(60), 1)
-            err = p.stderr.read()
+        data = os.urandom(10 << 20)  # more than one block, so the first progress line comes mid-copy
+        put(self.card / "DCIM/100MSDCF" / CLIP, data)
+        request, untouched = self.request(), self.card_state()
+        with self.start("--import", MF_GATE="1") as p:
+            try:
+                p.stdin.write(json.dumps(request) + "\n")
+                p.stdin.flush()
+                first = json.loads(p.stdout.readline())
+                p.stdin.write("cancel\n")
+                p.stdin.flush()
+                self.assertEqual(p.wait(60), 1)
+                err = p.stderr.read()
+            finally:
+                p.kill()
         self.assertLess(first["done"], first["total"])
         self.assertIn("Import cancelled. 0 of 1 files were copied.", err)
         self.assertEqual([x.name for x in self.farm.rglob("*") if x.is_file()], [])
         self.assertEqual(sync.read_set(self.app / "imports.txt"), set())
-        self.assertNotIn(PROJECT, json.loads(sync.CONFIG.read_text(encoding="utf-8-sig"))["projects"]
-                         if "projects" in json.loads(sync.CONFIG.read_text(encoding="utf-8-sig")) else [])
-        os.truncate(clip, 1 << 20)
+        self.assertNotIn(PROJECT, json.loads(sync.CONFIG.read_text(encoding="utf-8-sig")).get("projects", []))
         with self.start("--import") as p:  # the app keeps its end open: the import must still end by itself
-            p.stdin.write(json.dumps(self.request()) + "\n")
-            p.stdin.flush()
-            self.assertEqual(p.wait(60), 0, p.stderr.read())
+            try:
+                p.stdin.write(json.dumps(request) + "\n")
+                p.stdin.flush()
+                self.assertEqual(p.wait(60), 0, p.stderr.read())
+            finally:
+                p.kill()
+        self.assertEqual((self.farm / PROJECT / "camfootage" / CLIP).read_bytes(), data)
+        self.assertEqual(self.card_state(), untouched)
+
+    def test_usb_answer(self):
+        """STORAGE_DEVICE_DESCRIPTOR as Windows documents it, with the bus type at byte 28: 7 is USB, 11 SATA."""
+        def answer(bus):
+            return struct.pack("<II4B4III", 40, 40, 0, 0, 1, 0, 0, 0, 0, 0, bus, 0)
+
+        opened, asked = [], []
+
+        def open_volume(letter, access=0):
+            opened.append((letter, access))
+            return contextlib.nullcontext(1)
+
+        for bus, usb in ((7, True), (11, False), (17, False)):
+            def ioctl(handle, code, data=b"", size=0):
+                asked.append((code, data))
+                return answer(bus)
+
+            with patch.object(card, "open_volume", open_volume), patch.object(card, "ioctl", ioctl):
+                self.assertEqual(card.on_usb("E"), usb, bus)
+        self.assertEqual(opened[0], ("E", 0))  # no rights asked for: the app is not elevated
+        self.assertEqual(asked[0], (0x2D1400, bytes(12)))
 
     def test_developer_mode_off(self):
         steps = []
@@ -275,16 +329,25 @@ class WindowsImportTest(unittest.TestCase):
     def test_eject_calls(self):
         calls, refuse = [], []
 
+        opened, sent = [], []
+
         def ioctl(handle, code, data=b"", size=0):
             if code in refuse:
                 raise OSError("busy")
             calls.append(code)
+            sent.append(data)
 
-        with patch.object(card, "volumes", lambda: ["E:\\"]), patch.object(card, "identify", lambda p: "volume:CARD"), \
-                patch.object(card, "open_volume", lambda letter, access=0: contextlib.nullcontext(1)), \
+        def open_volume(letter, access=0):
+            opened.append((letter, access))
+            return contextlib.nullcontext(1)
+
+        with patch.object(card, "volumes", lambda: ["E:\\", "F:\\"]), patch.object(card, "identify", lambda p: "volume:CARD"), \
+                patch.object(card, "open_volume", open_volume), \
                 patch.object(card, "ioctl", ioctl), patch.object(card.time, "sleep", lambda s: None):
-            card.eject({"path": "E:\\", "id": "volume:CARD"})
+            card.eject({"path": "F:\\", "id": "volume:CARD"})
+            self.assertEqual(opened, [("F", 0xC0000000)])  # the letter asked for, no other
             self.assertEqual(calls, [0x90018, 0x90020, 0x2D4804, 0x2D4808])
+            self.assertEqual(sent, [b"", b"", b"\0", b""])
             calls.clear()
             with self.assertRaisesRegex(ValueError, "no longer connected"):
                 card.eject({"path": "E:\\", "id": "volume:OTHER"})
