@@ -163,7 +163,7 @@ def configure():
     PC, ADDRESS, REMOTE, LEVELS = f"{target}:{q['root']}/", q["address"], "/Volumes/" + q["share"], levels
     if WINDOWS:  # nothing is mounted: links go straight to the share
         REMOTE = "\\\\" + q["address"] + "\\" + q["share"]
-    MAPPINGS = {os.path.expanduser(k): v for k, v in mappings.items()}
+    MAPPINGS = {os.path.normpath(os.path.expanduser(k)) if WINDOWS else os.path.expanduser(k): v for k, v in mappings.items()}
     KEEP = tuple(k + "/" for k in keep)
     PREF, PROJECTS = preferences(c), registered(c)
     CONFIRMED = registered({"projects": c.get("confirmed")})

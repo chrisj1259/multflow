@@ -1,6 +1,6 @@
 # Setup with a Windows PC as the editing computer
 
-> **Experimental.** The sync and installer are tested with test files on one Windows PC. **Resolve on Windows opening these links has not been tested yet**, and neither has a second Windows PC over a real network. Try it with footage you have elsewhere, and check your first project closely.
+> **Experimental.** The sync and installer are tested with test files on one Windows PC that played both computers, over real SSH. **Resolve on Windows opening these links has not been tested yet**, and neither have two Windows PCs over a real network. Try it with footage you have elsewhere, and check your first project closely.
 
 This page replaces section 3 of the [normal setup](setup.md) and tells you what changes in section 4. The examples use `D:\Media` on the storage computer and `C:\Users\you\ResolveLocal` on this PC. **Back up your Resolve preferences and project library first.**
 
