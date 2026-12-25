@@ -1,70 +1,61 @@
 <div align="center">
 
-<img src="docs/logo.png" width="112" alt="FileFlow logo: two overlapping play buttons">
-
-# FileFlow
+<img src="docs/hero.png" width="100%" alt="multflow. Edit on either computer, relink nothing. Its menu bar panel shows an a6400 card ready to import and three projects on the Mac.">
 
 **One DaVinci Resolve project. Two computers. Nothing to relink.**
 
-Copy a card to your Windows desktop. Proxies are made there and land on your Mac laptop by themselves.<br>
-Your media stays on your own machines, and it works with the free version of Resolve.
-
 [Set up](docs/setup.md) · [Edit a shoot](docs/workflow.md) · [How it works](docs/how-it-works.md) · [Limits](#limits)
-
-<img src="docs/hero.png" width="100%" alt="The same six clips on a Windows desktop and a Mac laptop. The desktop makes proxies while the card copies, and finished ones are ready to edit on the laptop.">
-
-<sub>An illustration with sample clips. FileFlow runs in the background and has no window like this.</sub>
 
 </div>
 
+Plug a camera card into your Mac laptop. multflow copies the clips, checks them and uploads them to your Windows desktop. Proxies are made there and come back by themselves. Your media stays on your own machines, and it works with the free version of Resolve.
+
 > **Status: early.** It runs on one real setup so far (Windows 11 with an NVIDIA card, Apple Silicon Mac, free Resolve 21). Setup is manual and expects you to be comfortable with a terminal.
 
-## What it does
+## Features
 
-- **Automatic proxies.** The desktop spots new clips within seconds, waits until each copy is complete, and makes a 1080p proxy beside it. Resolve links it on its own.
-- **Local playback.** The laptop downloads each proxy as it finishes, so editing doesn't stream over Wi-Fi.
-- **No relinking.** Both computers share one folder layout, joined by Resolve's own Mapped Mounts.
-- **Music and effects too.** Save a sound in the shared folder on the laptop and it uploads to the desktop, checked byte for byte.
-- **Status at a glance.** The FileFlow app says what's ready and what's left, and warns if a folder mapping disappears.
-- **Full-size files when there's time.** Originals of active shoots download after proxies, pause while a card is copying, slow down while Resolve is open, and resume after a dropped connection.
-- **Safe cleanup.** Finishing a project checks every file against the desktop with SHA-256 before freeing space on the laptop. FileFlow never deletes footage on the desktop.
+- **Card import.** A menu bar app copies your card, checks each clip and uploads it. It never erases a card. Copying in Finder works too.
+- **Automatic proxies.** The desktop spots new clips within seconds, waits until each copy is complete, then makes a proxy, 1920 wide, beside the clip. Resolve links it on its own.
+- **Local playback.** Proxies live on the laptop, so editing doesn't stream over Wi-Fi.
+- **No relinking.** Both computers share one folder layout, joined by Resolve's Mapped Mounts, and one project library.
+- **Music and effects too.** Sounds you save on the laptop upload to the desktop, checked byte for byte.
+- **Full-size files when there's time.** They come after proxies, pause while a card is copying, slow down while Resolve is open and resume after a dropped connection.
+- **Status at a glance.** The app shows what's ready and what's left, and warns if a folder mapping disappears.
+- **Safe cleanup.** Finishing a project checks each file against the desktop with SHA-256 before freeing space on the laptop. multflow never deletes footage on the desktop.
 
-## No relinking
+## Screenshots
 
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/paths-dark.png">
-  <img src="docs/paths-light.png" width="760" alt="A clip, a song and a sound effect, each with its Windows path and matching Mac path">
-</picture>
+<img src="docs/app-panel.png" width="320" alt="The multflow menu bar panel: connected cards, transfers and the projects on this Mac">
+
+<img src="docs/app-import.png" width="460" alt="The import window: the camera, its shoots, the project and the folders that will be made">
+
+<img src="docs/app-projects.png" width="680" alt="The Projects window: projects on this Mac and on your PC, with their status and size">
+
+<img src="docs/app-connection.png" width="760" alt="The Connection page in Settings: the storage computer, its address and the shared folder, with a Test connection button">
+
+<img src="docs/app-settings.png" width="760" alt="The Settings window, with General, Organization, Cameras and Storage">
 
 </div>
 
 ## How it works
 
-<div align="center">
+<img src="docs/flow.png" width="100%" alt="Your card is imported on the Mac laptop and uploads to the media folder on the Windows desktop. The desktop makes proxies, which come back to the laptop first. Music and effects sync both ways.">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.png">
-  <img src="docs/flow-light.png" width="100%" alt="How files move. 1: the SD card is copied from the Mac to the desktop's media folder. 2: proxies go to the laptop first. 3: full-size files follow when there is time. 4: sounds added on the laptop go to the desktop. 5: both computers open the same project library.">
-</picture>
+Both computers open the same project library. Resolve swaps the start of each path, so there is nothing to relink.
 
-</div>
+<img src="docs/paths.png" width="100%" alt="A clip, a song and a sound effect, each with its Windows path under D:\Media and its matching Mac path under ~/ResolveLocal">
 
 ## Measured
 
-<div align="center">
+<img src="docs/timing.png" width="100%" alt="Seconds from a clip finishing its copy to the desktop to its proxy being on the laptop: 13 for a 50 MB clip, 23 for 55 MB and 13 for 96 MB. One test on home Wi-Fi.">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/timing-dark.png">
-  <img src="docs/timing-light.png" width="760" alt="Seconds from a clip finishing its copy to its proxy being on the laptop: 13 for a 50 MB clip, 23 for 55 MB and 13 for 96 MB">
-</picture>
-
-</div>
-
-Your network and footage will change these numbers. The card copy itself still runs at Wi-Fi speed.
+Your network and footage will change these numbers. Uploading the originals still runs at Wi-Fi speed.
 
 ## Get started
+
+You need a Windows PC with an NVIDIA GPU, and a Mac on macOS 14 or later with the Xcode command line tools.
 
 1. [Set it up](docs/setup.md)
 2. [Edit a shoot](docs/workflow.md)
@@ -72,10 +63,11 @@ Your network and footage will change these numbers. The card copy itself still r
 
 ## Limits
 
-- The desktop must be on and reachable. The project lives there, so there is no offline editing.
+- The desktop must be on and reachable to open a project. There is no offline editing.
 - Open a project on one computer at a time.
 - Proxies need an NVIDIA GPU (NVENC) for now.
-- Files imported from outside the shared folder, such as Downloads, stay on that computer.
+- `.mkv` and `.webm` files import, but get no proxies.
+- Files imported into Resolve from outside the shared folder, such as Downloads, stay on that computer.
 - Don't move a project's folder after importing from it. Resolve will lose the clips.
 
 ## Tests

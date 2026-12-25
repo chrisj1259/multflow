@@ -9,11 +9,11 @@ Reads go over ssh/scp, not SMB: macOS (Network Volumes privacy) blocks launchd j
 reading /Volumes, and the symlinks only need the mount for Resolve, which has access.
 """
 from pathlib import Path
-import shutil, json, base64, hashlib, ipaddress, re, threading, unicodedata, urllib.parse, zlib
+import shutil, json, base64, hashlib, ipaddress, re, socket, threading, unicodedata, urllib.parse, zlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-import contextlib, fcntl, os, signal, subprocess, sys, tempfile, time
+import contextlib, fcntl, functools, os, signal, stat, subprocess, sys, tempfile, time
 
-CACHE = Path.home() / "Library/Application Support/FileFlow/originals"
+CACHE = Path.home() / "Library/Application Support/multflow/originals"
 PINS = CACHE.parent / "pins.txt"
 MANIFEST = CACHE.parent / "manifest.tsv"
 CONFIG = CACHE.parent / "config.json"
@@ -21,7 +21,20 @@ FARM = str(Path.home() / "ResolveLocal")
 LOG = str(Path.home() / "Library/Logs/resolve-proxy-sync.log")
 SKIP = ("CacheClip/", ".resolve-backups/")
 PC = ADDRESS = REMOTE = SMB = ""  # configure() fills these from CONFIG
+FIELDS = ("host", "login", "address", "root", "share", "user")  # the connection; only login may be empty
+STRANGER = ("The media folder on the storage computer is not the one this Mac was using. Nothing was changed. "
+            "If that is on purpose, accept it in Settings > Connection.")
 LEVELS, MAPPINGS, KEEP = {}, {}, ()
+PROJECTS = frozenset()  # folded paths that are projects whatever LEVELS says
+CONFIRMED = frozenset()  # top folders whose grouping the person has decided
+NAME = r"[^\W_][\w. $-]*"  # a share, user or keep_local folder
+# The behaviour keys of config.json: their defaults, and what each may be besides the default's type.
+DEFAULTS = {"menu_icon": "always", "card_action": "notify", "notify_ready": True, "shoot_gap_hours": 4,
+            "cache_new": True, "reserve_gb": 30, "slow_with_resolve": True}
+CHOICES = {"menu_icon": ("always", "needed"), "card_action": ("notify", "import", "none"),
+           "shoot_gap_hours": range(1, 25), "reserve_gb": range(5, 501)}
+PREF = dict(DEFAULTS)
+READ_AT = None  # config.json's time when configure() read it
 PREFS = Path.home() / "Library/Preferences/Blackmagic Design/DaVinci Resolve"
 VIDEO = (".mp4", ".mov", ".mxf", ".avi", ".mts", ".m4v")
 UPLOAD = VIDEO + (".mkv", ".webm", ".wav", ".mp3", ".aac", ".m4a", ".aif", ".aiff", ".flac", ".ogg", ".opus", ".wma",
@@ -29,7 +42,10 @@ UPLOAD = VIDEO + (".mkv", ".webm", ".wav", ".mp3", ".aac", ".m4a", ".aif", ".aif
                   ".dng", ".arw", ".srt", ".vtt", ".ass", ".cube", ".3dl")
 SMALL = 200e6   # bytes; smaller uploads do not wait for a card copy. The PC reports them as one, too
 QUIET = 10      # seconds a new local file must be unchanged before it is uploaded
-TAILSCALE = "/usr/local/bin/tailscale"
+# Tailscale is optional. Command line install, Homebrew, or inside the App Store app.
+TAILSCALE = next((p for p in ("/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale",
+                              "/Applications/Tailscale.app/Contents/MacOS/Tailscale") if os.path.exists(p)),
+                 "/usr/local/bin/tailscale")
 RESERVE = 30 * 1024**3
 PASS = 60       # seconds before a pass pauses its originals and lets the app in
 SETTLE = 120    # seconds between the two observations of a new original
@@ -47,55 +63,205 @@ def log(msg):
         f.write(time.strftime("%m-%d %H:%M:%S ") + msg + "\n")
 
 
+def valid(key, value):
+    # type(), since a bool would pass for a number
+    return type(value) is type(DEFAULTS[key]) and (key not in CHOICES or value in CHOICES[key])
+
+
+def preferences(c):
+    """Every behaviour key. A missing or unusable one is its default: it must never stop a working setup."""
+    return {k: c[k] if k in c and valid(k, c[k]) else d for k, d in DEFAULTS.items()}
+
+
+def registered(c):
+    """The usable entries of "projects". The rest are skipped: they must never stop a working sync."""
+    listed, found = c.get("projects"), set()
+    for path in listed if isinstance(listed, list) else ():
+        parts = fold(path).split("/") if isinstance(path, str) else []
+        if parts[:2] == ["projects", "video"] and len(parts) > 2 and not {"", ".", "..", "proxy"} & set(parts):
+            found.add("/".join(parts))
+    return frozenset(found)
+
+
+def host_name(value):
+    """An IPv4 address or a computer name. Nothing that could read as an option, a path or a command."""
+    if not isinstance(value, str) or len(value) > 253:
+        return False
+    labels = value.split(".")
+    if labels[-1].isdecimal():  # numbers must be a whole address, not a name
+        try:
+            return str(ipaddress.IPv4Address(value)) == value
+        except ValueError:
+            return False
+    return all(re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?", part) for part in labels)
+
+
+def connection(c):
+    """The connection keys, checked: they reach ssh, scp, mount and Python on the PC."""
+    q = {k: c.get(k, "") if k == "login" else c.get(k) for k in FIELDS}
+    good = {"host": lambda v: re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", v),
+            "login": lambda v: not v or re.fullmatch(NAME, v), "address": host_name,
+            "root": lambda v: re.fullmatch(r"[A-Za-z]:(/[^/\\:*?\"<>|\x00-\x1f]+)+", v) and "/.." not in v,
+            "share": lambda v: re.fullmatch(NAME, v) and "/.." not in v,
+            "user": lambda v: re.fullmatch(NAME, v) and "/.." not in v}
+    for field, value in q.items():
+        if not isinstance(value, str) or not good[field](value):
+            raise ValueError(f'"{field}" is missing or not valid')
+    return q
+
+
+def checked(c):
+    """Every key the sync cannot do without or must not guess."""
+    q = connection(c)
+    levels = c.get("project_levels", {})
+    if not isinstance(levels, dict) or not all(type(n) is int and 1 <= n <= 5 for n in levels.values()):
+        raise ValueError('"project_levels" needs whole numbers from 1 to 5')
+    mappings, keep = c.get("mappings", {}), c.get("keep_local", [])
+    if not isinstance(mappings, dict) or not all(isinstance(v, str) for v in mappings.values()):
+        raise ValueError('"mappings" needs a folder name for each folder')
+    if not isinstance(keep, list) or not all(isinstance(k, str) and re.fullmatch(NAME, k) for k in keep):
+        raise ValueError('"keep_local" needs a list of top folder names')
+    return q, levels, mappings, keep
+
+
 def configure():
-    """Read this machine's settings. Any problem stops FileFlow before it changes something."""
-    global PC, ADDRESS, REMOTE, SMB, LEVELS, MAPPINGS, KEEP
+    """Read this machine's settings. Any problem stops multflow before it changes something."""
+    global PC, ADDRESS, REMOTE, SMB, LEVELS, MAPPINGS, KEEP, PREF, RESERVE, READ_AT, PROJECTS, CONFIRMED
     try:
+        READ_AT = CONFIG.stat().st_mtime_ns  # before reading: a save in between must still be seen
         c = json.loads(CONFIG.read_text())
-        name = r"[^\W_][\w. $-]*"
-        for field, pattern in (("host", r"[A-Za-z0-9][A-Za-z0-9._-]*"), ("root", r"[A-Za-z]:(/[^/\\:*?\"<>|]+)+"),
-                               ("share", name), ("user", name)):
-            if not isinstance(c.get(field), str) or not re.fullmatch(pattern, c[field]) or "/.." in c[field]:
-                raise ValueError(f'"{field}" is missing or not valid')
-        address = str(ipaddress.IPv4Address(c.get("address")))
-        levels = c.get("project_levels", {})
-        if not isinstance(levels, dict) or not all(type(n) is int and 1 <= n <= 5 for n in levels.values()):
-            raise ValueError('"project_levels" needs whole numbers from 1 to 5')
-        mappings, keep = c.get("mappings", {}), c.get("keep_local", [])
-        if not isinstance(mappings, dict) or not all(isinstance(v, str) for v in mappings.values()):
-            raise ValueError('"mappings" needs a folder name for each folder')
-        if not isinstance(keep, list) or not all(isinstance(k, str) and re.fullmatch(name, k) for k in keep):
-            raise ValueError('"keep_local" needs a list of top folder names')
+        q, levels, mappings, keep = checked(c)
     except (OSError, ValueError, AttributeError) as e:
-        sys.exit(f"FileFlow settings problem in {CONFIG}: {e}. Nothing was changed.")
-    PC, ADDRESS, REMOTE, LEVELS = f"{c['host']}:{c['root']}/", address, "/Volumes/" + c["share"], levels
+        sys.exit(f"multflow settings problem in {CONFIG}: {e}. Nothing was changed.")
+    target = f"{q['login']}@{q['host']}" if q["login"] else q["host"]
+    PC, ADDRESS, REMOTE, LEVELS = f"{target}:{q['root']}/", q["address"], "/Volumes/" + q["share"], levels
     MAPPINGS = {os.path.expanduser(k): v for k, v in mappings.items()}
     KEEP = tuple(k + "/" for k in keep)
-    SMB = f"smb://{urllib.parse.quote(c['user'])}@{address}/{urllib.parse.quote(c['share'])}"
+    PREF, PROJECTS = preferences(c), registered(c)
+    CONFIRMED = registered({"projects": c.get("confirmed")})
+    RESERVE = PREF["reserve_gb"] * 1024**3
+    SMB = f"smb://{urllib.parse.quote(q['user'])}@{ADDRESS}/{urllib.parse.quote(q['share'])}"
 
 
-def server():
+def server(remote=None):
     """Address the share is mounted from, or None. Asks the mount table, since touching a dead share can hang."""
     table = subprocess.run(["/sbin/mount"], capture_output=True, text=True).stdout
-    found = re.search(rf"^//(?:[^@/]*@)?([^/]+)/.* on {re.escape(REMOTE)} \(", table, re.M)
+    found = re.search(rf"^//(?:[^@/]*@)?([^/]+)/.* on {re.escape(remote or REMOTE)} \(", table, re.M)
     return found and found.group(1)
 
 
 def sharing(address, tries=1):
-    return any(subprocess.run(["/usr/bin/nc", "-z", "-G", "3", address, "445"], capture_output=True).returncode == 0
-               for _ in range(tries))
+    return any(answers(address, 445) for _ in range(tries))
+
+
+def answers(address, port):
+    try:  # -G bounds the connection, the timeout a name that never resolves
+        return subprocess.run(["/usr/bin/nc", "-z", "-G", "3", address, str(port)],
+                              capture_output=True, timeout=10).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def peer_address(address):
+    """Where Tailscale currently reaches the computer at address, or None."""
+    try:
+        status = subprocess.run([TAILSCALE, "status", "--json"], capture_output=True, check=True, timeout=5)
+        # A name is looked up only here, where Tailscale exists; a numeric address comes back as it is.
+        address = socket.gethostbyname(address)
+        peer = next(p for p in json.loads(status.stdout)["Peer"].values() if address in p["TailscaleIPs"])
+        return str(ipaddress.IPv4Address(peer["CurAddr"].rpartition(":")[0]))
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, StopIteration, subprocess.SubprocessError):
+        return None
+
+
+# What the computer calls itself. Also part of the Connection test.
+WHO = r"""
+import socket
+def names():
+    name = socket.gethostname()
+    try:
+        return [name, *socket.gethostbyname_ex(name)[2]]
+    except OSError:
+        return [name]
+"""
+
+
+def pc_names():
+    """The PC's own name and addresses, or None when it cannot be asked."""
+    try:
+        return windows(WHO + "import json\nprint(json.dumps({'names': names()}))\n", [], timeout=20)["names"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
+def same_server(mounted, address, host, names=()):
+    """Whether the name in the mount table is the configured computer: by name, by address, through Tailscale
+    or by what that computer calls itself."""
+    def plain(name):
+        name = urllib.parse.unquote(name).casefold().rstrip(".")
+        return name.removesuffix("._smb._tcp.local").removesuffix(".local")
+
+    def addresses(name):
+        try:
+            return {found[4][0] for found in socket.getaddrinfo(name, 445, socket.AF_INET)}
+        except (OSError, UnicodeError):
+            return set()
+
+    if plain(mounted) in map(plain, (address, host, *names)):
+        return True
+    theirs = addresses(urllib.parse.unquote(mounted)) or addresses(plain(mounted))
+    if theirs & set(names):
+        return True
+    return bool(theirs & (addresses(address) | addresses(host))) or peer_address(address) in theirs
+
+
+def configured(now, names=()):
+    return same_server(now, ADDRESS, PC.partition(":")[0].rpartition("@")[2], names)
+
+
+def note_server(now):
+    """Records, for the app, a share of this name that another computer serves. Says nothing when in doubt."""
+    noted = PINS.with_name("othershare.txt")
+    if not configured(now):
+        names = pc_names()
+        if names is None:
+            return
+        if not configured(now, names):
+            if not noted.exists():
+                write(noted, f"{os.path.basename(REMOTE)} is connected from {now}, not from {ADDRESS}. "
+                             "Eject it in Finder, then connect it again.")
+                log(noted.read_text())
+            return
+    noted.unlink(missing_ok=True)
+
+
+def numeric(name):
+    try:
+        ipaddress.IPv4Address(name)
+        return True
+    except ValueError:
+        return False
 
 
 def mount():
     """Connect the share with the password from the login Keychain, directly at home and by Tailscale elsewhere.
     False while the PC is away."""
     now = server()
-    if now and now != ADDRESS:
-        if sharing(now, tries=3):
+    # A computer name may come back in another case or with a final dot.
+    if now and now.casefold().rstrip(".") != ADDRESS.casefold().rstrip("."):
+        # Finder's "Name._smb._tcp.local" is nothing to probe, so it is never unmounted.
+        if not host_name(now) or sharing(now, tries=3):
+            note_server(now)
+            return True
+        # A numeric address is our own direct route. A name that is not ours is left alone under Resolve.
+        if not numeric(now) and resolve_open() and not configured(now):
+            note_server(now)
             return True
         # We left home, so this connection is dead. Without force the unmount would wait for the PC.
         subprocess.run(["/usr/sbin/diskutil", "unmount", "force", REMOTE], capture_output=True)
         now = None
+    if not now or now.casefold().rstrip(".") == ADDRESS.casefold().rstrip("."):
+        PINS.with_name("othershare.txt").unlink(missing_ok=True)
     ip = lan()
     direct = ip if ip and sharing(ip) else None
     if now:
@@ -116,7 +282,7 @@ def mount():
 
 def options(ip=None):
     # ssh keeps the first value it sees, so the direct route goes first. %C differs per route.
-    direct = ["-o", "HostName=" + ip, "-o", "HostKeyAlias=" + PC.partition(":")[0],
+    direct = ["-o", "HostName=" + ip, "-o", "HostKeyAlias=" + PC.partition(":")[0].rpartition("@")[2],
               "-o", "ConnectTimeout=2",
               "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=2",
               "-o", "ControlPersist=60"] if ip else []
@@ -147,16 +313,14 @@ def lan():
         if time.monotonic() >= route["until"]:
             ip = None
             try:
-                status = subprocess.run([TAILSCALE, "status", "--json"], capture_output=True, check=True, timeout=5)
-                peer = next(p for p in json.loads(status.stdout)["Peer"].values()
-                            if ADDRESS in p["TailscaleIPs"])
-                found = ipaddress.IPv4Address(peer["CurAddr"].rpartition(":")[0])
-                path = subprocess.run(["/sbin/route", "-n", "get", str(found)], capture_output=True, text=True,
-                                      check=True, timeout=5).stdout
-                if (found.is_private and "gateway:" not in path and re.search(r"interface: en\d", path)
-                        and reachable(str(found))):
-                    ip = str(found)
-            except (OSError, ValueError, AttributeError, KeyError, TypeError, StopIteration, subprocess.SubprocessError):
+                found = peer_address(ADDRESS)
+                if found:
+                    path = subprocess.run(["/sbin/route", "-n", "get", found], capture_output=True, text=True,
+                                          check=True, timeout=5).stdout
+                    if (ipaddress.IPv4Address(found).is_private and "gateway:" not in path
+                            and re.search(r"interface: en\d", path) and reachable(found)):
+                        ip = found
+            except (OSError, ValueError, subprocess.SubprocessError):
                 pass
             route.update(ip=ip, until=time.monotonic() + 60)
         return route["ip"]
@@ -177,8 +341,11 @@ def transfer(send):
 def fetch(rel, dest):
     # scp joins the shared connection but never starts one; lan() and Feed do.
     # It also expands remote globs, so "[x]" could silently fetch a sibling.
-    source = PC + re.sub(r"([\[\]*?{}\\])", r"\\\1", rel)
-    transfer(lambda opts: subprocess.run(["scp", "-q", *opts, source, dest], check=True,
+    target, _, root = PC.partition(":")
+    login, _, host = target.rpartition("@")
+    who = ["-o", f'User="{login}"'] if login else []  # scp refuses a space in login@host
+    source = host + ":" + re.sub(r"([\[\]*?{}\\])", r"\\\1", root + rel)
+    transfer(lambda opts: subprocess.run(["scp", "-q", *who, *opts, source, dest], check=True,
                                          stdin=subprocess.DEVNULL, capture_output=True, timeout=4 * 3600))
     os.chmod(dest, 0o644)
 
@@ -238,7 +405,7 @@ def stream(rel, part, stop, opts):
     with open(part, "ab") as f:
         proc = subprocess.Popen(ssh(opts, python(SEND)), stdin=subprocess.PIPE, stdout=f, stderr=subprocess.PIPE)
         try:
-            ask(proc, rel=rel, offset=f.tell(), share=SHARE if resolve_open() else 0)
+            ask(proc, rel=rel, offset=f.tell(), share=SHARE if PREF["slow_with_resolve"] and resolve_open() else 0)
             while proc.poll() is None:
                 if stop():
                     return False
@@ -348,7 +515,7 @@ def upload(rel, stop, opts):
             answer = json.loads(proc.stdout.readline())
             if "offset" in answer:
                 f.seek(answer["offset"])
-                share, begin, sent, rate = SHARE if resolve_open() else 0, None, 0, None
+                share, begin, sent, rate = SHARE if PREF["slow_with_resolve"] and resolve_open() else 0, None, 0, None
                 for block in iter(lambda: f.read(65536), b""):
                     if stop():
                         return None
@@ -380,7 +547,25 @@ def upload(rel, stop, opts):
 
 # Answers as soon as the file list has new content or a card copy starts or ends.
 # .activity: "copying" or "idle", then the number of proxies still to make.
-WATCH = r"""
+# Which media folder this is: its disk and folder number. A new disk, folder or computer changes it.
+LIBRARY = r"""
+import os
+def library(root):
+    try:
+        r = os.stat(root)
+    except OSError:
+        return None
+    return f'{r.st_dev & 0xffffffff}:{r.st_ino & 0xffffffffffffffff}'  # as before Python 3.12
+"""
+
+
+IDENTIFY = LIBRARY + r"""
+import json, sys
+print(json.dumps({'library': library(json.load(sys.stdin)['root'])}))
+"""
+
+
+WATCH = LIBRARY + r"""
 import base64, hashlib, json, os, re, sys, time, zlib
 q = json.loads(sys.stdin.readline())
 end, last, answer = time.monotonic() + q['wait'], None, {'manifest': None}
@@ -396,6 +581,7 @@ while True:
     except OSError:  # being replaced
         if time.monotonic() >= end + 5:
             raise
+    answer['library'] = library(q['root'])
     try:
         path = q['root'] + '.activity'
         with open(path, encoding='utf-8-sig') as f:
@@ -409,6 +595,33 @@ while True:
         break
     time.sleep(1)
 """
+
+
+def write(path, text):
+    """All of text or the old file, never half of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".new")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+def same_library(seen):
+    """A new, emptied or different computer behind the same name must not thin out this Mac's copies.
+    seen is what the PC answers now, or None; a new one is only ever taken on by --accept-library."""
+    mine, stranger = PINS.with_name("library.txt"), PINS.with_name("stranger.txt")
+    if mine.exists() and mine.read_text() != seen:
+        if seen and not (stranger.exists() and stranger.read_text() == seen):
+            write(stranger, seen)
+            log(STRANGER)
+            notify(STRANGER)
+        raise Offline
+    if not mine.exists() and seen:
+        write(mine, seen)
+    stranger.unlink(missing_ok=True)
+
+
+def windows_library():
+    return windows(IDENTIFY, [], timeout=60)["library"]
 
 
 class Feed:
@@ -445,6 +658,7 @@ class Feed:
         if code:
             raise Offline
         answer = json.loads(self.answer[0])
+        same_library(answer.get("library"))
         if self.paused and not answer["paused"]:
             settled_path().unlink(missing_ok=True)  # originals may continue
         self.paused = answer["paused"]
@@ -453,7 +667,7 @@ class Feed:
         if not answer["manifest"]:
             return False
         data = zlib.decompress(base64.b64decode(answer["manifest"]))
-        if not data.strip():
+        if not data or not data.strip() and MANIFEST.exists() and MANIFEST.read_bytes().strip():
             raise ValueError("empty manifest")  # never "PC has nothing": that would delete every proxy
         MANIFEST.parent.mkdir(parents=True, exist_ok=True)
         tmp = MANIFEST.with_suffix(".new")
@@ -493,11 +707,28 @@ def plan(entries, pinned=(), existing=()):
     return real_dirs, links
 
 
+@functools.lru_cache(maxsize=4)
+def parents(projects):
+    """Every folder under projects/video that holds a registered project."""
+    return frozenset("/".join(p.split("/")[:i]) for p in projects for i in range(3, p.count("/") + 1))
+
+
 def project(rel):
     parts = rel.split("/")
     if parts[:2] != ["projects", "video"] or len(parts) < 4:
         return None
-    depth = 3 + LEVELS.get(parts[2], 0)
+    if PROJECTS:
+        folded = fold(rel).split("/")
+        for i in range(len(parts) - 1, 2, -1):  # the longest match
+            if "/".join(folded[:i]) in PROJECTS:
+                return "/".join(parts[:i])
+    level = LEVELS.get(parts[2])
+    if level is None:  # the app matches categories without case; an exact name still wins
+        level = next((n for k, n in LEVELS.items() if k.casefold() == parts[2].casefold()), 0)
+    depth = 3 + level
+    if PROJECTS:  # never a project around a registered one: go down until beside it
+        while depth < len(parts) and "/".join(folded[:depth]) in parents(PROJECTS):
+            depth += 1
     if len(parts) <= depth or "Proxy" in parts[:depth]:
         return None
     return "/".join(parts[:depth])
@@ -514,6 +745,56 @@ def save_set(path, values):
     tmp.replace(path)
 
 
+def finish_regroup():
+    """Completes a regrouping that was interrupted. The config.json write is what decides it: without it nothing
+    else had changed yet. Call under the sync's lock, before touching pins."""
+    journal = PINS.with_name("regroup.json")
+    if not journal.exists():
+        return
+    j = json.loads(journal.read_text())
+    if {fold(p) for p in j["chosen"]} <= registered(json.loads(CONFIG.read_text())):
+        known = PINS.with_name("projects.txt")
+        save_set(known, read_set(known) - set(j["split"]) | set(j["known"]))
+        save_set(PINS, read_set(PINS) - set(j["split"]) | set(j["pins"]))
+    journal.unlink()
+
+
+def questions(rels, confirmed):
+    """Top folders with videos in folders of their own that nobody has decided about."""
+    levels = {k.casefold() for k in LEVELS}  # a level already groups those
+    tops = {}
+    for rel in rels:
+        parts = rel.split("/")
+        if (len(parts) < 4 or parts[:2] != ["projects", "video"] or parts[2].casefold() in levels
+                or not rel.lower().endswith(VIDEO) or {"proxy", "proxymedia"} & {p.casefold() for p in parts[:-1]}):
+            continue
+        top = tops.setdefault("/".join(parts[:3]), {"videos": 0, "loose": 0, "children": {}})
+        top["videos"] += 1
+        if len(parts) == 4:
+            top["loose"] += 1
+            continue
+        child = top["children"].setdefault("/".join(parts[:4]), {"videos": 0, "direct": 0, "children": {}})
+        child["videos"] += 1
+        if len(parts) == 5:
+            child["direct"] += 1
+        else:
+            grand = "/".join(parts[:5])
+            child["children"][grand] = child["children"].get(grand, 0) + 1
+    found = []
+    for path, top in sorted(tops.items()):
+        children = []
+        for name, child in sorted(top["children"].items()):
+            # Not the ones that are a project already, or hold one.
+            if any(p == fold(name) or p.startswith(fold(name) + "/") for p in PROJECTS):
+                continue
+            deep = not child["direct"]
+            children.append({"path": name, "videos": child["videos"], "deep": deep, "children": [
+                {"path": g, "videos": n} for g, n in sorted(child["children"].items())] if deep else []})
+        if children and fold(path) not in confirmed | PROJECTS:
+            found.append({"path": path, "videos": top["videos"], "loose": top["loose"], "children": children})
+    return found
+
+
 def discover(entries):
     # Remember old folders permanently so a finished shoot stays finished.
     known = PINS.with_name("projects.txt")
@@ -521,7 +802,15 @@ def discover(entries):
     current = {project(r) for r in entries if r.lower().endswith(VIDEO) and not is_proxy(r)}
     current.discard(None)
     pins = read_set(PINS)
-    if known.exists() and current - previous:
+    fresh = PINS.with_name("fresh.txt")  # this Mac was just connected for the first time
+    if fresh.exists():
+        if questions(entries, CONFIRMED):
+            return pins  # nothing is grouped or pinned until the person has said what the projects are
+        if os.path.isdir(FARM):  # what is on this Mac already is not part of the old archive
+            pins |= set(filter(None, (project(rel) for rel, _ in local_files())))
+            save_set(PINS, pins)
+        fresh.unlink()
+    if PREF["cache_new"] and known.exists() and current - previous:
         pins.update(current - previous)
         save_set(PINS, pins)
     if current - previous or not known.exists():
@@ -599,7 +888,20 @@ def require_closed():
         raise ValueError("Save and quit Resolve on the Mac first.")
 
 
-def manage(action, folder):
+def manage(action, folder, *confirmed):
+    """confirmed: the file count and bytes the person agreed to clear."""
+    if action != "--finish":
+        return change(action, folder)
+    try:  # never wait: an import holds this while it waits for our own lock
+        only = lock("card-import.lock", 0)
+    except BlockingIOError:
+        raise ValueError("A card import is running. Nothing was cleared. Try Finish again when it is done.")
+    with only:
+        change(action, folder, *confirmed)
+
+
+def change(action, folder, *confirmed):
+    finish_regroup()
     known = read_set(PINS.with_name("projects.txt"))
     pins = read_set(PINS)
     if (folder not in known or project(folder + "/clip.mp4") != folder
@@ -611,26 +913,50 @@ def manage(action, folder):
         return
     if folder not in pins:
         raise ValueError("This project is no longer active.")
-    files = originals(folder)
+    def mine(rel):  # never a project registered inside this folder
+        return fold(project(rel) or "") == fold(folder)
+
+    files = [f for f in originals(folder) if mine(f[1])]
     # Files made on this Mac go too, once the PC has them, under the PC's spelling of their names.
     seen, own = uploads(), {}
     for rel, info in local_files():
-        if fold(rel).startswith(fold(folder) + "/"):
+        if fold(rel).startswith(fold(folder) + "/") and mine(rel):
             last = seen.get(rel, {})
             ok = last.get("status") == "done" and [last["size"], last["mtime"]] == [info.st_size, info.st_mtime_ns]
             if action == "--finish" and not ok:
-                raise ValueError(f"{rel} has not reached the PC yet. Nothing was cleared. Check Status.")
+                raise ValueError(f"{rel} has not reached the PC yet. Nothing was cleared. Open Projects to see why.")
             own[Path(FARM, rel)] = rel, (info.st_size, info.st_mtime_ns)
             files.append((Path(FARM, rel), last.get("name", rel)))
     size = sum(p.stat().st_size for p, _ in files)
     if action == "--size":
         print(f"{len(files)} local files ({size / 1e9:.2f} GB)")
         return
+    if action == "--size-json":
+        print(json.dumps({"files": len(files), "bytes": size}))
+        return
     if action != "--finish":
         raise ValueError("Unknown action")
+    if confirmed and [int(n) for n in confirmed] != [len(files), size]:
+        raise ValueError("This project changed since you checked it. Nothing was cleared. Try Finish again.")
     require_closed()
     if not os.path.ismount(REMOTE):
-        raise ValueError("Connect ResolveMedia first.")
+        raise ValueError(f"Connect {os.path.basename(REMOTE)} first.")
+    try:
+        library = windows_library()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        library = None
+    if not library:
+        raise ValueError("Could not check which media folder the storage computer has. Nothing was cleared.")
+    try:
+        same_library(library)
+    except Offline:
+        raise ValueError(STRANGER)
+    def version(path):
+        info = path.lstat()
+        return info.st_size, info.st_mtime_ns
+
+    # Each file's size and time as it was hashed.
+    seen = {path: own[path][1] if path in own else version(path) for path, _ in files}
     # Ask Windows last, so its answer is as fresh as possible when the copies go.
     local = {path: digest(path) for path, _ in files}
     hashes = windows_hashes([rel for _, rel in files])
@@ -640,17 +966,27 @@ def manage(action, folder):
         if (Path(FARM) / rel).parent.resolve() != (Path(FARM) / rel).parent:
             raise ValueError("Unexpected link in the local folder. Cleanup stopped.")
     require_closed()
-    for path, (rel, before) in own.items():
-        if (path.stat().st_size, path.stat().st_mtime_ns) != before:
-            raise ValueError(f"{rel} changed during the check. Nothing was cleared.")
     for path, rel in files:
-        link = Path(FARM) / rel
-        if path not in own and link.is_symlink() and os.readlink(link) == str(path):
-            set_link(rel, os.path.join(REMOTE, rel))
-    for path, name in files + originals(folder, partial=True):
-        path.unlink()
-        if path in own:
-            set_link(own[path][0], os.path.join(REMOTE, name))
+        if version(path) != seen[path]:
+            raise ValueError(f"{rel} changed during the check. Nothing was cleared.")
+    partials, cleared = [f for f in originals(folder, partial=True) if mine(f[1])], 0
+    try:
+        for path, rel in files:
+            if version(path) != seen[path]:  # again, right before it goes
+                raise ValueError(f"{rel} changed during the cleanup.")
+            link = Path(FARM) / rel
+            if path not in own and link.is_symlink() and os.readlink(link) == str(path):
+                set_link(rel, os.path.join(REMOTE, rel))
+            path.unlink()
+            cleared += seen[path][0]
+            if path in own:
+                set_link(own[path][0], os.path.join(REMOTE, rel))
+        for path, _ in partials:
+            path.unlink()
+    except (OSError, ValueError) as e:
+        settled_path().unlink(missing_ok=True)  # the next pass repairs the links
+        raise ValueError(f"Cleanup stopped: {e} Cleared {cleared / 1e9:.2f} GB of local copies before that. "
+                         "Nothing on the PC changed.")
     save_set(PINS, pins - {folder})
     log(f"finished {folder}, cleared {size} bytes of local originals")
     print(f"Finished. Cleared {size / 1e9:.2f} GB of local copies. Windows files and proxies are unchanged.")
@@ -676,6 +1012,11 @@ def fold(rel):
     return unicodedata.normalize("NFC", rel).casefold()
 
 
+def owner(rel, info):
+    """A proxy as multflow left it. Anything else at that path is someone else's."""
+    return f"{fold(rel)}\t{info.st_size}\t{info.st_mtime_ns}"
+
+
 def uploads(new=None):
     """What happened to each local file, by relative path. Saves new when given."""
     path = PINS.with_name("uploads.json")
@@ -686,12 +1027,19 @@ def uploads(new=None):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def gives_way():
+    """waits(size, rel): whether an upload waits while the PC is busy. The app's card imports never do:
+    each clip starts proxy work on the PC, so the next one would wait for it."""
+    imports = {fold(rel) for rel in read_set(PINS.with_name("imports.txt"))}
+    return lambda size, rel: size >= SMALL and fold(rel) not in imports
+
+
 def being_written(path):
     out = subprocess.run(["/usr/sbin/lsof", "-w", "-F", "a", "--", path], capture_output=True, text=True).stdout
     return any(line in ("aw", "au") for line in out.splitlines())
 
 
-def to_upload(entries, stamps):
+def to_upload(entries, stamps, uploading=True):
     """(size, path) of local files the PC may not have, or may have with other content. Smallest first."""
     on_pc = {fold(r): f"{entries[r]}\t{stamps.get(r, 0)}" for r in entries}
     seen, now, found = uploads(), time.time(), []
@@ -704,7 +1052,8 @@ def to_upload(entries, stamps):
             # A finished upload that later vanishes from the PC was removed there on purpose.
             elif last.get("pc") == there or last["status"] == "done" and there is None:
                 continue
-        if now - info.st_ctime >= QUIET and not being_written(os.path.join(FARM, rel)):
+        # Only counting skips lsof: one process per file is far too slow after a card import.
+        if now - info.st_ctime >= QUIET and not (uploading and being_written(os.path.join(FARM, rel))):
             found.append((info.st_size, rel))
     return sorted(found)
 
@@ -734,15 +1083,17 @@ def warnings():
     found = [f"{text[u['status']]} {rel}" + (f" ({u['why']})" if u.get("why") else "")
              for rel, u in sorted(uploads().items())
              if u["status"] in text and u.get("tries", 3) >= 3 and os.path.lexists(os.path.join(FARM, rel))]
-    return mapping_problems() + found
+    other = PINS.with_name("othershare.txt")
+    return ([STRANGER] * PINS.with_name("stranger.txt").exists() + ([other.read_text()] if other.exists() else [])
+            + mapping_problems() + found)
 
 
 def notify(text):
     # Never worth failing or delaying a sync for.
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        # The app shows it, so it carries FileFlow's name and icon instead of Script Editor's.
-        subprocess.run(["/usr/bin/open", "-gjn", "--env", "FILEFLOW_NOTE=" + text,
-                        str(Path.home() / "Applications/FileFlow.app")], capture_output=True, timeout=10)
+        # The app shows it, so it carries multflow's name and icon instead of Script Editor's.
+        subprocess.run(["/usr/bin/open", "-gjn", "--env", "MULTFLOW_NOTE=" + text,
+                        str(Path.home() / "Applications/multflow.app")], capture_output=True, timeout=10)
 
 
 def clips(entries):
@@ -775,7 +1126,7 @@ def announce(entries):
             continue
         known.update(rel for rel, _ in batch)
         save_set(path, known)
-        if not first:
+        if not first and PREF["notify_ready"]:
             count = len(batch)
             notify(f"{os.path.basename(folder)}: {count} new clip{'s are' if count > 1 else ' is'} ready to edit.")
     if first:
@@ -783,38 +1134,96 @@ def announce(entries):
     return again
 
 
-def status():
-    lines = ["The PC is connected." if reachable() else
-             "The PC cannot be reached. Clips already on this Mac still work, and FileFlow carries on when it is back."]
-    if not os.path.ismount(REMOTE):
-        lines.append(f"{os.path.basename(REMOTE)} is not connected.")
-    entries, stamps = parse(MANIFEST.read_bytes()) if MANIFEST.exists() else ({}, {})
-    done = {}
-    for folder, _, _, ready in clips(entries):
-        done.setdefault(folder, []).append(ready)
-    for folder in sorted(read_set(PINS)) + [k.rstrip("/") for k in KEEP]:
-        full = [r for r in stamps if r.startswith(folder + "/") and not is_proxy(r) and not r.endswith(".part")]
-        if not full:
+def real(rel):
+    """Whether rel is a file really in ResolveLocal. Never follows a link, so never touches the share."""
+    path, mode = FARM, 0
+    for part in rel.split("/"):
+        path = os.path.join(path, part)
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError:
+            return False
+        if stat.S_ISLNK(mode):
+            return False
+    return stat.S_ISREG(mode)
+
+
+def count(folders, entries, stamps):
+    """{folder: its clips, ready proxies, full-size files and those on this Mac}, in one walk of the list."""
+    found = {f: {"clips": 0, "ready": 0, "files": 0, "local_files": 0, "local_bytes": 0, "left_bytes": 0}
+             for f in folders}
+    proxies = set()  # C1.MP4 and C1.MOV share one proxy name: only one of them has it
+    for folder, _, proxy, ready in clips(entries):
+        if folder in found:
+            found[folder]["clips"] += 1
+            found[folder]["ready"] += ready and proxy not in proxies
+            proxies.add(proxy)
+    for rel in stamps:
+        if is_proxy(rel) or rel.endswith(".part"):
             continue
-        left = [r for r in full if not (os.path.isfile(CACHE / stamps[r] / r) or
-                                        os.path.isfile(f"{FARM}/{r}") and
-                                        os.path.realpath(f"{FARM}/{r}").startswith(os.path.realpath(FARM) + "/"))]
-        text = f"{os.path.basename(folder)}: "
-        if folder in done:
-            text += f"{sum(done[folder])} of {len(done[folder])} clips ready to edit. "
-        text += f"{len(full) - len(left)} of {len(full)} full-size files on this Mac"
-        lines.append(text + (f", about {sum(entries[r] for r in left) / 1e9:.1f} GB to go." if left else "."))
+        parts = rel.split("/")
+        inside = [c for c in (found.get("/".join(parts[:i])) for i in range(1, len(parts))) if c]
+        if not inside:
+            continue
+        here = any(there and os.path.getsize(p) == entries[rel] for p, there in
+                   ((CACHE / stamps[rel] / rel, os.path.isfile(CACHE / stamps[rel] / rel)),
+                    (os.path.join(FARM, rel), real(rel))))
+        for c in inside:
+            c["files"] += 1
+            c["local_files"] += here
+            c["local_bytes" if here else "left_bytes"] += entries[rel]
+    return found
+
+
+def survey():
+    """What --status says and --status-json sends: (connected, mounted, entries, stamps, problems, waiting)."""
+    connected, mounted = bool(reachable()), bool(server())  # ismount can hang on a dead share
+    entries, stamps = parse(MANIFEST.read_bytes()) if MANIFEST.exists() else ({}, {})
     stuck = [line.split("\t")[2] for line in sorted(read_set(PINS.with_name("failed.txt")))]
     problems = warnings() + [f"Could not copy yet, will retry: {rel}" for rel in stuck if rel in entries]
-    try:
-        waiting = len(to_upload(entries, stamps))
-    except OSError:
-        waiting = 0
-    if waiting:
-        lines.append(f"{waiting} new file{'s' if waiting > 1 else ''} on this Mac still to upload.")
     if len(problems) > 10:
         problems[10:] = [f"And {len(problems) - 10} more, listed in {LOG}."]
+    try:
+        waiting = len(to_upload(entries, stamps, uploading=False))
+    except OSError:
+        waiting = 0
+    return connected, mounted, entries, stamps, problems, waiting
+
+
+def status():
+    connected, mounted, entries, stamps, problems, waiting = survey()
+    lines = ["The PC is connected." if connected else
+             "The PC cannot be reached. Clips already on this Mac still work, and multflow carries on when it is back."]
+    if not mounted:
+        lines.append(f"{os.path.basename(REMOTE)} is not connected.")
+    folders = sorted(read_set(PINS)) + [k.rstrip("/") for k in KEEP]
+    counts = count(folders, entries, stamps)
+    for folder in folders:
+        c = counts[folder]
+        if not c["files"]:
+            continue
+        text = f"{os.path.basename(folder)}: "
+        if c["clips"]:
+            text += f"{c['ready']} of {c['clips']} clips ready to edit. "
+        text += f"{c['local_files']} of {c['files']} full-size files on this Mac"
+        lines.append(text + (f", about {c['left_bytes'] / 1e9:.1f} GB to go." if c["local_files"] < c["files"] else "."))
+    if waiting:
+        lines.append(f"{waiting} new file{'s' if waiting > 1 else ''} on this Mac still to upload.")
     return "\n\n".join(lines + problems)
+
+
+def overview():
+    """The app's Overview: every known project, then the folders always kept here."""
+    connected, mounted, entries, stamps, problems, waiting = survey()
+    known, pins = sorted(read_set(PINS.with_name("projects.txt"))), read_set(PINS)
+    keep = [k.rstrip("/") for k in KEEP]
+    counts = count(known + keep, entries, stamps)
+    projects = [{"path": p, "name": p.rsplit("/", 1)[-1], "group": " / ".join(p.split("/")[2:-1]),
+                 "active": p in pins, **counts[p], "left_bytes": counts[p]["left_bytes"] if p in pins else 0}
+                for p in known]
+    kept = [{"name": k, **{f: counts[k][f] for f in ("files", "local_files", "local_bytes")}} for k in keep]
+    return {"connected": connected, "mounted": mounted, "projects": projects, "keep": kept,
+            "problems": problems, "waiting": waiting}
 
 
 def set_link(node, target):
@@ -835,7 +1244,7 @@ def settled_path():
 
 
 def state(manifest):
-    settings = repr((LEVELS, MAPPINGS, KEEP)).encode()
+    settings = repr((LEVELS, MAPPINGS, KEEP, RESERVE, sorted(PROJECTS), sorted(CONFIRMED))).encode()
     return hashlib.sha256(manifest + settings + (PINS.read_bytes() if PINS.exists() else b"")).hexdigest()
 
 
@@ -854,6 +1263,8 @@ def parse(manifest):
         raise ValueError("empty manifest")
     entries, stamps = {}, {}
     for line in lines:
+        if not line:
+            continue  # all an empty library's list holds
         rel, size, *stamp = line.split("\t")
         if not rel or any(part in ("", ".", "..") for part in rel.split("/")):
             raise ValueError("invalid manifest path")
@@ -868,8 +1279,12 @@ def parse(manifest):
 def sync(feed):
     """One pass over MANIFEST. True while originals wait for time, a pause or their second check."""
     deadline = time.monotonic() + PASS
+    finish_regroup()
     manifest = MANIFEST.read_bytes()
     entries, stamps = parse(manifest)
+    owned_path = PINS.with_name("proxies.txt")  # proxies multflow put here: path, size, time
+    if not entries and (read_set(PINS.with_name("projects.txt")) or read_set(owned_path)):
+        raise ValueError("empty manifest")
     pins = tuple(x.rstrip("/") + "/" for x in discover(entries) if x) + KEEP
     pinned = {rel: CACHE / stamp / rel for rel, stamp in stamps.items()
               if rel.startswith(pins) and not is_proxy(rel) and not rel.endswith(".part")}
@@ -907,6 +1322,18 @@ def sync(feed):
             else:
                 missing.append(node)
         set_link(node, target)
+    if not any(os.path.islink(os.path.join(FARM, d)) for d in ("projects", "projects/video")):
+        os.makedirs(os.path.join(FARM, "projects/video"), exist_ok=True)
+
+    # Only a file recorded here may be replaced or deleted under Proxy.
+    if not owned_path.exists():
+        save_set(owned_path, {owner(r, os.lstat(os.path.join(FARM, r))) for r in entries
+                              if is_proxy(r) and real(r) and os.path.getsize(os.path.join(FARM, r)) == entries[r]})
+    owned, owned_lock = read_set(owned_path), threading.Lock()
+
+    def ours(rel):
+        p = os.path.join(FARM, rel)
+        return not os.path.lexists(p) or owner(rel, os.lstat(p)) in owned
 
     key = lambda rel: f"{entries[rel]}\t{stamps.get(rel, 0)}\t{rel}"
     newest = lambda rel: -int(stamps.get(rel, 0))
@@ -950,7 +1377,16 @@ def sync(feed):
             fetch(rel, tmp)
             if os.path.getsize(tmp) != entries[rel]:
                 raise OSError("size differs from manifest")
-            os.replace(tmp, p)
+            line = owner(rel, os.lstat(tmp))
+            with owned_lock:
+                if not ours(rel):
+                    return False
+                # Recorded before it appears, so a stop in between leaves no unknown file.
+                with open(owned_path, "a") as record:
+                    record.write(line + "\n")
+                owned.add(line)
+                os.replace(tmp, p)
+            return True
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -985,7 +1421,7 @@ def sync(feed):
 
     # Overlap SSH handshakes and transfers without flooding the PC.
     copied, busy = 0, False
-    todo = sorted((r for r in entries if is_proxy(r) and not in_place(r)), key=newest)
+    todo = sorted((r for r in entries if is_proxy(r) and not in_place(r) and ours(r)), key=newest)
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = {pool.submit(copy_proxy, r): r for r in todo if not resting(r)}
         try:
@@ -994,8 +1430,7 @@ def sync(feed):
                 done, waiting = wait(waiting, timeout=0.5, return_when=FIRST_COMPLETED)
                 for job in done:
                     try:
-                        job.result()
-                        copied += 1
+                        copied += job.result()
                         failed.pop(key(jobs[job]), None)
                     except (OSError, subprocess.SubprocessError) as e:
                         failure(jobs[job], e)
@@ -1007,8 +1442,13 @@ def sync(feed):
             for job in jobs:
                 job.cancel()
 
+    waits = gives_way()
+    held = False  # one large upload that waits must not block a card import behind it
     for size, rel in to_upload(entries, stamps):
-        halt = lambda: stop() or feed.paused and size >= SMALL
+        if feed.paused and waits(size, rel):
+            held = True
+            continue
+        halt = lambda: stop() or feed.paused and waits(size, rel)
         if busy or halt():
             busy = True
             break
@@ -1033,6 +1473,7 @@ def sync(feed):
         if answer["status"] == "refused":
             answer["pc"] = None
         uploads({**seen, rel: answer})
+    busy = busy or held
 
     # A Finder copy can appear on the PC before it is complete. Look at new project
     # originals twice, minutes apart: here, then at the file itself on the PC. The
@@ -1095,7 +1536,7 @@ def sync(feed):
     # round trips for originals. Inspect only the local side of each link.
     # A folder made here may be spelled in another case or accent form than on the PC.
     keep_links, keep_files = {fold(r) for r in links}, {fold(r) for r in entries}
-    removed = 0
+    removed, present = 0, set()  # present: our proxies that are still here
     folders = [FARM]
     while folders:
         with os.scandir(folders.pop()) as items:
@@ -1104,16 +1545,24 @@ def sync(feed):
                     continue  # Resolve's own
                 rel = os.path.relpath(item.path, FARM)
                 if item.is_symlink():
-                    if fold(rel) in keep_links:
+                    if fold(rel) in keep_links or is_proxy(rel):  # multflow makes no links under Proxy
                         continue
                 elif item.is_dir(follow_symlinks=False):
                     folders.append(item.path)
                     continue
-                elif (not item.is_file(follow_symlinks=False) or not is_proxy(rel)
-                      or fold(rel) in keep_files or rel.endswith(".part")):
+                elif not item.is_file(follow_symlinks=False) or not is_proxy(rel) or rel.endswith(".part"):
                     continue
+                else:
+                    line = owner(rel, item.stat(follow_symlinks=False))
+                    if line not in owned:
+                        continue
+                    if fold(rel) in keep_files:
+                        present.add(line)
+                        continue
                 os.unlink(item.path)
                 removed += 1
+    if present != read_set(owned_path):  # drops the lines of files that are gone or replaced
+        save_set(owned_path, present)
     if copied or removed:
         log(f"synced: {copied} proxies copied, {removed} stale entries removed")
 
@@ -1131,7 +1580,7 @@ def sync(feed):
         for text in fresh:
             log(text)
         if fresh:
-            notify(fresh[0] if len(fresh) == 1 else f"{len(fresh)} things need attention. Open FileFlow and choose Status.")
+            notify(fresh[0] if len(fresh) == 1 else f"{len(fresh)} things need attention. Open multflow and choose Projects.")
         if current_warnings != read_set(told):
             save_set(told, current_warnings)
     save_set(settled_path(), {f"{state(manifest)} {min(again)}"})
@@ -1166,17 +1615,21 @@ def run():
             feed.ask(0)
             feed.take()
             # Each launch remounts a lost share and reads the settings, so leave when either changes.
-            settings = CONFIG.stat().st_mtime_ns if CONFIG.exists() else 0
+            settings = READ_AT or (CONFIG.stat().st_mtime_ns if CONFIG.exists() else 0)
             while settings == (CONFIG.stat().st_mtime_ns if CONFIG.exists() else 0):
                 local = False
                 if time.monotonic() >= scan:
                     if not server():
                         break
                     scan = time.monotonic() + QUIET
-                    local = MANIFEST.exists() and any(size < SMALL or not feed.paused for size, _ in
+                    waits = gives_way()
+                    local = MANIFEST.exists() and any(not (feed.paused and waits(size, rel)) for size, rel in
                                                       to_upload(*parse(MANIFEST.read_bytes())))
                 if local or needed():
                     with lock("resolve-proxy-sync.lock", float("inf")):
+                        # An import registers its project under this lock, before copying: never pass without it.
+                        if settings != (CONFIG.stat().st_mtime_ns if CONFIG.exists() else 0):
+                            break
                         busy = sync(feed)
                 elif not busy and time.monotonic() >= feed.until:
                     break
@@ -1199,6 +1652,9 @@ if __name__ == "__main__":
     selftest()
     if sys.argv[1:] == ["--selftest"]:
         print("ok"); sys.exit()
+    # A new Mac, before the Connection page: the background sync stays quiet.
+    if not CONFIG.exists() and sys.argv[1:] in ([], ["--active"], ["--inactive"]):
+        sys.exit()
     configure()
     if sys.argv[1:] in (["--active"], ["--inactive"]):
         known = read_set(PINS.with_name("projects.txt"))
@@ -1207,6 +1663,9 @@ if __name__ == "__main__":
         sys.exit()
     if sys.argv[1:] == ["--status"]:
         print(status())
+        sys.exit()
+    if sys.argv[1:] == ["--status-json"]:
+        print(json.dumps(overview()))
         sys.exit()
     if os.path.islink(FARM):
         sys.exit("ResolveLocal is a link, not a folder. Nothing was changed.")
@@ -1218,9 +1677,10 @@ if __name__ == "__main__":
     try:
         held = lock("resolve-proxy-sync.lock", 180)
     except BlockingIOError:
-        sys.exit("FileFlow has been copying for 3 minutes without a break. Nothing was changed. Try again shortly.")
+        sys.exit("multflow has been copying for 3 minutes without a break. Nothing was changed. Try again shortly.")
     with held:
-        if len(sys.argv) == 3:
+        extra = sys.argv[3:]
+        if len(sys.argv) == 3 or (len(extra) == 2 and sys.argv[1] == "--finish" and all(n.isdecimal() for n in extra)):
             try:
                 manage(*sys.argv[1:])
             except (OSError, ValueError, subprocess.SubprocessError) as e:
