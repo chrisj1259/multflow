@@ -234,7 +234,7 @@ class WindowsSyncTest(unittest.TestCase):
             self.linked(w, CLIP, copy)
             new = SHOOT + "/mine.MP4"
             w.put(new, b"made here", w.farm)
-            with self.assertRaisesRegex(ValueError, "multflow.cmd --status"):
+            with self.assertRaisesRegex(ValueError, "Open Projects to see why"):
                 sync.manage("--finish", SHOOT)
             w.sync()
             w.sync()
