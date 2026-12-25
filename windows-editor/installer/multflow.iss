@@ -20,6 +20,12 @@ UninstallDisplayIcon={app}\multflow.ico
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern dark
+WizardBackColor=#0b0b0c
+; the mark on the same ground, one file per display scaling
+WizardImageFile=wizard-large-*.png
+WizardSmallImageFile=wizard-small-*.png
+WizardImageBackColor=#0b0b0c
+WizardSmallImageBackColor=#0b0b0c
 DisableWelcomePage=yes
 DisableDirPage=yes
 DisableProgramGroupPage=yes
