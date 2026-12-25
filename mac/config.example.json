@@ -4,13 +4,21 @@
   "root": "D:/Media",
   "share": "ResolveMedia",
   "user": "resolvemedia",
-  "project_levels": {
-    "clients": 2,
-    "personal": 1
-  },
+  "project_folders": [
+    "music",
+    "final"
+  ],
+  "devices": {},
   "keep_local": [
     "audio"
   ],
+  "menu_icon": "always",
+  "card_action": "notify",
+  "notify_ready": true,
+  "shoot_gap_hours": 4,
+  "cache_new": true,
+  "reserve_gb": 30,
+  "slow_with_resolve": true,
   "mappings": {
     "~/ResolveLocal": "D:\\Media",
     "~/ResolveLocal/projects": "/Volumes/ResolveMedia/projects"

@@ -1,6 +1,10 @@
 $ErrorActionPreference="Stop"
 . "$PSScriptRoot\..\config.ps1"
 $Root = (Read-Config).mediaRoot
+# stop before changing anything if the share name is taken by something else
+$old = Get-SmbShare -Name ResolveMedia -EA 0
+if($old -and ($old.Path.TrimEnd('\') -ne $Root -or -not $old.EncryptData)){
+  throw "A share named ResolveMedia already exists (folder $($old.Path), encrypted: $($old.EncryptData)). It must point to $Root and be encrypted. Fix or remove it (Remove-SmbShare ResolveMedia), then run this again. Nothing was changed." }
 Set-LocalUser -Name resolvemedia -PasswordNeverExpires $true -Description "SMB only: ResolveMedia share"
 # keep it off the sign-in screen
 $k="HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList"

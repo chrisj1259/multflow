@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>local.fileflow.sync</string>
+	<string>local.multflow.sync</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>@HOME@/.local/bin/resolvemedia-mount.sh</string>

@@ -24,7 +24,7 @@ function Read-Config {
     }
     $c | Add-Member tools $tools -PassThru
   } catch {
-    [Console]::Error.WriteLine("FileFlow stopped, nothing was changed. ${file}: $_")
+    [Console]::Error.WriteLine("multflow stopped, nothing was changed. ${file}: $_")
     exit 1
   }
 }

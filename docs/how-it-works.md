@@ -5,18 +5,20 @@
 A scheduled task starts `proxyjob.ps1` every minute, and each run repeats its scan every 7 seconds.
 
 - A clip is ready when two scans agree on its size and time and nothing has it open for writing.
-- Proxies are 1080p H.264 with a short GOP. They keep the source's timecode, color range and audio, and are written as `.part`, then renamed.
+- Proxies are 1920 wide H.264 with a short GOP. They keep the source's timecode, color range and audio, and are written as `.part`, then renamed.
 - After encoding, the job checks the duration, and checks that the source didn't change meanwhile.
 - A broken clip gets three spaced tries, then waits until the file changes.
-- `.manifest.tsv` lists every file. `.activity` tells the Mac when a copy is running.
+- `.manifest.tsv` lists the files in the share, leaving out render cache, timeline backups and unfinished files. `.activity` tells the Mac when a copy is running.
 
 ## On the Mac
+
+The multflow menu bar app, written in Swift, shows cards, transfers and projects. Importing a card copies the clips into `~/ResolveLocal` and checks them. The sync then uploads them to the PC. Other large uploads wait while the PC is busy; card imports don't.
 
 A LaunchAgent runs `resolve-proxy-sync.py`, which asks the PC to answer when something changes.
 
 - `~/ResolveLocal` mirrors the media folder. Proxies are real local files. Other files link to the share or to a local cache.
 - It connects directly on the same network and falls back to the private network elsewhere. Host keys are always checked.
-- The share itself uses the direct route at home when the PC allows it. FileFlow never switches it while Resolve is open or a file is in use, unless the connection is already dead.
+- The share itself uses the direct route at home when the PC allows it. multflow never switches it while Resolve is open or a file is in use, unless the connection is already dead.
 - A resumed file must match the PC's SHA-256 before it is used.
 
 ## What we learned about Resolve 21

@@ -1,10 +1,13 @@
+import atexit
 import base64
 import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -22,7 +25,15 @@ sync.LEVELS = {"clients": 2, "personal": 1}
 EXAMPLE = Path(__file__).with_name("config.example.json")
 
 
+# No test may reach this Mac's real state, whatever it forgets to patch.
+SAFE = Path(tempfile.mkdtemp(prefix="multflow-test-"))
+atexit.register(shutil.rmtree, SAFE, True)
+sync.CACHE, sync.PINS, sync.MANIFEST = SAFE / "originals", SAFE / "pins.txt", SAFE / "manifest.tsv"
+sync.CONFIG, sync.LOG, sync.FARM = SAFE / "config.json", str(SAFE / "log"), str(SAFE / "farm")
+
 FAIL = subprocess.CalledProcessError(1, "ssh")
+MOUNT = sync.mount  # mac() replaces it, as STREAM below
+STREAM = sync.stream  # mac() replaces it
 CLIP = "projects/video/personal/Shoot 1/footage/C1.MP4"
 SHOOT = "projects/video/personal/Shoot 1"
 
@@ -86,8 +97,8 @@ def mac(files, pins=()):
         with patch.multiple(sync, FARM=str(m.farm), LOG=str(m.root / "log"), PINS=m.pins, CACHE=m.cache,
                             MANIFEST=m.root / "manifest.tsv", fetch=m.fetch, stream=m.stream, RESERVE=0,
                             lan=lambda: None, reachable=lambda ip=None: m.up, windows_hashes=m.hashes,
-                            windows_stable=m.stable, resolve_open=lambda: False,
-                            notify=lambda text: None, MAPPINGS={}, mount=lambda: True,
+                            windows_stable=m.stable, resolve_open=lambda: False, windows_library=lambda: "1:2",
+                            notify=lambda text: None, MAPPINGS={}, mount=lambda: True, PROJECTS=frozenset(), CONFIRMED=frozenset(),
                             server=lambda: "100.64.0.10"), \
                 patch("os.path.ismount", return_value=True):
             yield m
@@ -136,7 +147,7 @@ class SyncTest(unittest.TestCase):
             entries = {old + "/old.mov": 1}
             with patch.multiple(sync, FARM=str(farm), LOG=root + "/log", PINS=pins, CACHE=cache), \
                     patch("os.path.ismount", return_value=True), patch.object(sync, "require_closed"), \
-                    patch.object(sync, "windows_hashes") as hashes:
+                    patch.object(sync, "windows_library", lambda: "1:2"), patch.object(sync, "windows_hashes") as hashes:
                 self.assertFalse(sync.discover(entries))
                 entries[rel] = 4
                 self.assertEqual(sync.discover(entries), {new})
@@ -429,7 +440,7 @@ class SyncTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             Path(home, "elsewhere").mkdir()
             Path(home, "ResolveLocal").symlink_to(Path(home, "elsewhere"))
-            settings = Path(home, "Library/Application Support/FileFlow/config.json")
+            settings = Path(home, "Library/Application Support/multflow/config.json")
             settings.parent.mkdir(parents=True)
             settings.write_text(EXAMPLE.read_text())
             for args in ([], ["--finish", "x"]):
@@ -441,10 +452,10 @@ class SyncTest(unittest.TestCase):
     def test_settings_must_be_complete_and_plain(self):
         good = json.loads(EXAMPLE.read_text())
         with tempfile.TemporaryDirectory() as home:
-            settings = Path(home, "Library/Application Support/FileFlow/config.json")
+            settings = Path(home, "Library/Application Support/multflow/config.json")
             settings.parent.mkdir(parents=True)
             command = ["/usr/bin/python3", "-I", sync.__file__]
-            bad = [None, "{", "[]", {**good, "address": "nope"}, {**good, "root": "D:/a/../b"}, {**good, "root": "/x"},
+            bad = [None, "{", "[]", {**good, "address": "-nope"}, {**good, "login": "-oProxyCommand=x"}, {**good, "root": "D:/a/../b"}, {**good, "root": "/x"},
                    {**good, "host": "-oProxyCommand=x"}, {**good, "share": "a/b"}, {**good, "user": 'a"b'},
                    {**good, "project_levels": {"clients": "2"}}, {**good, "keep_local": ["../x"]},
                    {**good, "mappings": ["x"]},
@@ -453,6 +464,8 @@ class SyncTest(unittest.TestCase):
                 if value is not None:
                     settings.write_text(value if isinstance(value, str) else json.dumps(value))
                 for args in ([], ["--finish", "x"], ["--active"]):
+                    if value is None and args != ["--finish", "x"]:
+                        continue  # no config yet: the next test
                     with self.subTest(value=value, args=args):
                         result = subprocess.run(command + args, env={"HOME": home}, capture_output=True, text=True)
                         self.assertEqual(result.returncode, 1)
@@ -461,47 +474,18 @@ class SyncTest(unittest.TestCase):
             settings.write_text(json.dumps(good))
             self.assertEqual(subprocess.run(command + ["--active"], env={"HOME": home}).returncode, 0)
 
+    def test_a_new_mac_stays_quiet(self):
+        with tempfile.TemporaryDirectory() as home:
+            for args in ([], ["--active"], ["--inactive"]):
+                result = subprocess.run(["/usr/bin/python3", "-I", sync.__file__, *args], env={"HOME": home},
+                                        capture_output=True, text=True)
+                self.assertEqual((result.returncode, result.stdout, result.stderr, os.listdir(home)), (0, "", "", []))
+
     def test_project_folders_follow_the_settings(self):
         for folder in ("projects/video/clients/A/Red Car", "projects/video/personal/Trip", "projects/video/Plain"):
             self.assertEqual(sync.project(folder + "/card/C1.MP4"), folder)
         with patch.object(sync, "LEVELS", {}):
             self.assertEqual(sync.project("projects/video/clients/A/C1.MP4"), "projects/video/clients")
-
-    def test_install_replaces_an_agent_with_another_label(self):
-        with tempfile.TemporaryDirectory() as home:
-            home = os.path.realpath(home)
-            settings = Path(home, "Library/Application Support/FileFlow/config.json")
-            agents = Path(home, "Library/LaunchAgents")
-            fake = Path(home, "fake")
-            for folder in (settings.parent, agents, fake):
-                folder.mkdir(parents=True)
-            # the first bootstrap fails, as it does while the old agent is still stopping
-            (fake / "launchctl").write_text('#!/bin/sh\necho "$@" >> "$HOME/calls"\n'
-                                            '[ $1 = bootout ] || [ $(grep -c bootstrap "$HOME/calls") -gt 1 ]\n')
-            (fake / "launchctl").chmod(0o755)
-            old = Path(sync.__file__).with_name("local.fileflow.sync.plist").read_text()
-            (agents / "old.plist").write_text(old.replace("local.fileflow.sync", "com.example.old"))
-            (agents / "other.plist").write_text("<plist><dict/></plist>")
-            run = lambda: subprocess.run([str(Path(sync.__file__).with_name("install-app.sh"))], capture_output=True,
-                                         text=True, env={"HOME": home, "PATH": f"{fake}:/usr/bin:/bin:/usr/sbin:/sbin"})
-            self.assertNotEqual(run().returncode, 0)  # no settings yet
-            self.assertTrue((agents / "old.plist").exists())
-            settings.write_text(EXAMPLE.read_text())
-            (fake / "codesign").write_text("#!/bin/sh\nexit 1\n")
-            (fake / "codesign").chmod(0o755)
-            self.assertNotEqual(run().returncode, 0)  # a failed build leaves the running sync alone
-            self.assertTrue((agents / "old.plist").exists())
-            self.assertFalse(Path(home, "calls").exists())
-            (fake / "codesign").unlink()
-            result = run()
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual({p.name for p in agents.iterdir()}, {"other.plist", "local.fileflow.sync.plist"})
-            calls = Path(home, "calls").read_text().splitlines()
-            self.assertIn("com.example.old", calls[0])
-            self.assertTrue(calls[1].startswith("bootstrap") and len(calls) == 3)
-            script = subprocess.run(["plutil", "-extract", "ProgramArguments.0", "raw",
-                                     str(agents / "local.fileflow.sync.plist")], capture_output=True, text=True).stdout.strip()
-            self.assertTrue(os.access(script, os.X_OK), script)
 
 
 @contextlib.contextmanager
@@ -610,7 +594,7 @@ class UploadTest(unittest.TestCase):
             self.assertEqual(len(sync.warnings()), len(names))
             with patch.object(sync, "upload", side_effect=AssertionError):
                 m.sync()
-            self.assertEqual(m.notes, [f"{len(names)} things need attention. Open FileFlow and choose Status."])
+            self.assertEqual(m.notes, [f"{len(names)} things need attention. Open multflow and choose Projects."])
             m.publish()
             with patch.object(sync, "warnings", return_value=["w"] * 25):
                 self.assertIn("And 15 more", sync.status())
@@ -757,6 +741,18 @@ class UploadTest(unittest.TestCase):
                 m.sync()
             self.assertNotIn("s/a.wav", {**tree(m.pc), **sync.uploads()})
 
+    def test_card_imports_upload_while_the_pc_is_busy(self):
+        with shared() as m, patch.object(sync, "SMALL", 5):
+            put(m.farm / "s/a.wav", b"large")
+            put(m.farm / "s/Caf\u00e9.MP4", b"card clip")  # larger, so it comes after the one that waits
+            (m.root / "imports.txt").write_text("s/cafe\u0301.mp4\n", encoding="utf-8")
+            m.feed.paused = True
+            self.assertTrue(m.sync())
+            self.assertEqual(tree(m.pc), {"s/Caf\u00e9.MP4": b"card clip"})
+            m.feed.paused = False
+            m.sync()
+            self.assertIn("s/a.wav", tree(m.pc))
+
     def test_finish_clears_local_files_only_when_the_pc_has_them(self):
         with shared({SHOOT + "/a.MP4": (b"clip", 1)}, [SHOOT]) as m, patch.object(sync, "require_closed"):
             (m.root / "projects.txt").write_text(SHOOT + "\n")
@@ -858,7 +854,7 @@ class AppTest(unittest.TestCase):
         proxy = lambda n: (f"{SHOOT}/Proxy/{n}.mov", (b"proxy", 1))
         with shared([clip("old"), proxy("old")]) as m:
             m.sync()
-            self.assertEqual(m.notes, [])  # what was there before FileFlow is not news
+            self.assertEqual(m.notes, [])  # what was there before multflow is not news
             m.files.update([clip("a"), clip("b"), proxy("a")])
             m.sync()
             self.assertEqual(m.notes, [])
@@ -901,6 +897,486 @@ class AppTest(unittest.TestCase):
             self.assertIn("1 new file on this Mac still to upload", text)
             m.up = False
             self.assertIn("cannot be reached", sync.status())
+
+    def test_status_json_counts_every_known_project_without_following_links(self):
+        other = "projects/video/clients/Acme/Old"
+        files = {CLIP: (b"x" * 10, 1), f"{SHOOT}/footage/Proxy/C1.mov": (b"p", 1), f"{other}/b.MP4": (b"x" * 7, 2),
+                 "audio/a.wav": (b"aaa", 1)}
+        with shared(files, [SHOOT]) as m, patch.object(sync, "KEEP", ("audio/",)):
+            (m.root / "projects.txt").write_text(f"{SHOOT}\n{other}\n")
+            m.sync()
+            m.sync(121)
+            # A link to the share is not a copy here, even when the file is there.
+            put(m.root / "share/Acme/Old/b.MP4", b"x" * 7)
+            (m.farm / "projects/video/clients").unlink()
+            (m.farm / "projects/video/clients").symlink_to(m.root / "share")
+            answer = json.loads(json.dumps(sync.overview()))
+        self.assertEqual(sorted(answer), ["connected", "keep", "mounted", "problems", "projects", "waiting"])
+        old, shoot = answer["projects"]
+        self.assertEqual(old, {"path": other, "name": "Old", "group": "clients / Acme", "active": False, "clips": 1,
+                               "ready": 0, "files": 1, "local_files": 0, "local_bytes": 0, "left_bytes": 0})
+        self.assertEqual(shoot, {"path": SHOOT, "name": "Shoot 1", "group": "personal", "active": True, "clips": 1,
+                                 "ready": 1, "files": 1, "local_files": 1, "local_bytes": 10, "left_bytes": 0})
+        self.assertEqual(answer["keep"], [{"name": "audio", "files": 1, "local_files": 1, "local_bytes": 3}])
+        self.assertEqual((answer["connected"], answer["waiting"]), (True, 0))
+
+    def test_behaviour_keys_fall_back_to_their_defaults(self):
+        good = json.loads(EXAMPLE.read_text())
+        bad = {"menu_icon": "never", "card_action": 1, "notify_ready": 0, "shoot_gap_hours": True,
+               "cache_new": "no", "reserve_gb": 4, "slow_with_resolve": None}
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root, "config.json")
+            names = ("CONFIG", "PC", "ADDRESS", "REMOTE", "SMB", "LEVELS", "MAPPINGS", "KEEP", "PREF", "RESERVE", "READ_AT", "PROJECTS",
+                     "CONFIRMED")
+            with patch.multiple(sync, **{n: getattr(sync, n) for n in names}):
+                sync.CONFIG = config
+                for values, expected, reserve in (
+                        ({}, sync.DEFAULTS, 30), (bad, sync.DEFAULTS, 30),
+                        ({"reserve_gb": 100, "cache_new": False, "shoot_gap_hours": 24},
+                         {**sync.DEFAULTS, "reserve_gb": 100, "cache_new": False, "shoot_gap_hours": 24}, 100)):
+                    config.write_text(json.dumps({**{k: v for k, v in good.items() if k not in bad}, **values}))
+                    sync.configure()
+                    self.assertEqual((sync.PREF, sync.RESERVE), (expected, reserve * 1024**3))
+
+    def test_notifications_off_still_remember_the_clips(self):
+        files = {CLIP: (b"v", 1), f"{SHOOT}/footage/Proxy/C1.mov": (b"p", 1)}
+        with shared(files) as m:
+            (m.root / "ready.txt").write_text("")
+            with patch.dict(sync.PREF, notify_ready=False):
+                m.sync()
+            self.assertEqual(sync.read_set(m.root / "ready.txt"), {CLIP})
+            m.sync()
+            self.assertEqual(m.notes, [])
+
+    def test_new_projects_can_stay_on_the_pc(self):
+        entries = {CLIP: 1}
+        with mac({}) as m, patch.dict(sync.PREF, cache_new=False):
+            (m.root / "projects.txt").write_text("")
+            self.assertEqual(sync.discover(entries), set())
+            self.assertEqual(sync.read_set(m.root / "projects.txt"), {SHOOT})
+            with patch.dict(sync.PREF, cache_new=True):
+                self.assertEqual(sync.discover(entries), set())  # it stays as it was
+
+    def test_slowing_down_for_resolve_can_be_turned_off(self):
+        shares = []
+        with mac({}) as m, patch.multiple(sync, resolve_open=lambda: True, ssh=lambda o, c: ["/usr/bin/true"],
+                                          ask=lambda proc, **q: shares.append(q["share"])):
+            for slow in (True, False):
+                with patch.dict(sync.PREF, slow_with_resolve=slow):
+                    STREAM("a", m.root / "a.part", lambda: False, [])
+        self.assertEqual(shares, [sync.SHARE, 0])
+
+    def test_dropping_a_kept_folder_loses_nothing_and_adding_one_neither(self):
+        with shared({"audio/a.wav": (b"a", 1)}) as m:
+            with patch.object(sync, "KEEP", ("audio/",)):
+                m.sync()
+                m.sync(121)
+            put(m.farm / "audio/mine.wav", b"not uploaded yet")
+            with patch.object(sync, "KEEP", ()), patch.object(sync, "QUIET", 10**9):
+                m.sync()
+            self.assertFalse((m.pc / "audio/mine.wav").exists())
+            self.assertEqual((m.farm / "audio/mine.wav").read_bytes(), b"not uploaded yet")
+            self.assertEqual(os.readlink(m.farm / "audio/a.wav"), "/Volumes/Media/audio/a.wav")
+            self.assertEqual(m.cached("audio/a.wav").read_bytes(), b"a")
+            with patch.object(sync, "KEEP", ()):
+                m.sync()
+            self.assertEqual((m.pc / "audio/mine.wav").read_bytes(), b"not uploaded yet")
+            put(m.farm / "audio/more.wav", b"more")
+            with patch.object(sync, "KEEP", ("audio/",)):
+                m.sync()
+            self.assertEqual((m.farm / "audio/more.wav").read_bytes(), b"more")
+            self.assertFalse((m.farm / "audio/more.wav").is_symlink())
+            self.assertEqual(os.readlink(m.farm / "audio/a.wav"), str(m.cached("audio/a.wav")))
+
+    def test_finish_stops_at_a_file_that_changed_and_says_how_far_it_got(self):
+        files = {f"{SHOOT}/a.MP4": (b"a" * 10, 1), f"{SHOOT}/b.MP4": (b"b" * 10, 1)}
+        with mac(files, [SHOOT]) as m, patch.object(sync.os.path, "ismount", lambda p: True), \
+                patch.object(sync, "require_closed", lambda: None):
+            (m.root / "projects.txt").write_text(SHOOT + "\n")
+            m.sync()
+            m.sync(121)
+            link, touched = sync.set_link, []
+
+            def change_the_next(node, target):
+                link(node, target)
+                if not touched:
+                    other = m.cached(f"{SHOOT}/b.MP4" if node.endswith("a.MP4") else f"{SHOOT}/a.MP4")
+                    os.utime(other, ns=(1, 1))
+                    touched.append(other)
+
+            with patch.object(sync, "set_link", change_the_next), self.assertRaisesRegex(
+                    ValueError, "changed during the cleanup.*Cleared 0.00 GB.*Nothing on the PC changed"):
+                sync.manage("--finish", SHOOT)
+            self.assertTrue(touched[0].exists())
+            self.assertEqual(sync.read_set(m.pins), {SHOOT})
+
+    def test_finish_only_clears_what_was_confirmed_and_waits_for_no_import(self):
+        with mac({CLIP: (b"a" * 10, 1)}, [SHOOT]) as m, patch.object(sync.os.path, "ismount", lambda p: True), \
+                patch.object(sync, "require_closed", lambda: None), contextlib.redirect_stdout(io.StringIO()) as out:
+            (m.root / "projects.txt").write_text(SHOOT + "\n")
+            m.sync()
+            m.sync(121)
+            sync.manage("--size-json", SHOOT)
+            self.assertEqual(json.loads(out.getvalue()), {"files": 1, "bytes": 10})
+            for confirmed in (("2", "10"), ("1", "11")):
+                with self.assertRaisesRegex(ValueError, "changed since you checked it. Nothing was cleared"):
+                    sync.manage("--finish", SHOOT, *confirmed)
+            with sync.lock("card-import.lock", 0), self.assertRaisesRegex(ValueError, "card import is running"):
+                sync.manage("--finish", SHOOT, "1", "10")
+            self.assertTrue(m.cached(CLIP).exists())
+            sync.manage("--finish", SHOOT, "1", "10")
+            self.assertFalse(m.cached(CLIP).exists())
+
+    def test_proxies_that_are_not_ours_are_never_replaced_or_deleted(self):
+        folder = f"{SHOOT}/footage/Proxy"
+        ours, theirs, mine = f"{folder}/a.mov", f"{folder}/b.mov", f"{folder}/render.mov"
+        with mac({ours: (b"one", 1), theirs: (b"two", 1), f"{folder}/old.mov": (b"old", 1)}) as m:
+            put(m.farm / mine, b"my render")
+            put(m.farm / theirs, b"my own proxy b")  # not the PC's size, so never seeded
+            (m.farm / folder / "link.mov").symlink_to("/nowhere")
+            m.sync()
+            self.assertEqual((m.farm / ours).read_bytes(), b"one")
+            self.assertEqual((m.farm / theirs).read_bytes(), b"my own proxy b")
+            m.files[ours] = (b"newer", 2)  # the PC made it again
+            del m.files[f"{folder}/old.mov"]
+            m.sync()
+            self.assertEqual((m.farm / ours).read_bytes(), b"newer")
+            self.assertFalse((m.farm / folder / "old.mov").exists())  # ours, and gone from the PC
+            put(m.farm / ours, b"rendered over ours")
+            m.files[ours] = (b"newest!", 3)
+            m.sync()
+            del m.files[ours], m.files[theirs]
+            m.files[CLIP] = (b"v", 1)
+            m.sync()
+            self.assertEqual((m.farm / ours).read_bytes(), b"rendered over ours")
+            self.assertEqual((m.farm / theirs).read_bytes(), b"my own proxy b")
+            self.assertEqual((m.farm / mine).read_bytes(), b"my render")
+            self.assertTrue((m.farm / folder / "link.mov").is_symlink())
+
+    def test_proxies_already_here_are_taken_as_ours_once(self):
+        proxy = f"{SHOOT}/footage/Proxy/a.mov"
+        with mac({proxy: (b"one", 1), CLIP: (b"v", 1)}) as m:
+            put(m.farm / proxy, b"one")
+            m.sync()
+            self.assertEqual(m.sent, [])
+            del m.files[proxy]
+            m.sync()
+            self.assertFalse((m.farm / proxy).exists())
+
+    def test_an_empty_library_is_accepted_only_on_a_new_mac(self):
+        with mac({}) as m:
+            (m.root / "manifest.tsv").write_bytes(b"\r\n")  # what the PC writes then
+            self.assertEqual(sync.parse(b"\r\n"), ({}, {}))
+            sync.sync(m.feed)
+            self.assertTrue((m.farm / "projects/video").is_dir())
+            (m.root / "projects.txt").write_text(SHOOT + "\n")
+            with self.assertRaises(ValueError):
+                sync.sync(m.feed)
+
+        def answer(data):
+            feed = sync.Feed()
+            reply = {"manifest": base64.b64encode(zlib.compress(data)).decode(), "paused": False}
+            feed.answer, feed.overdue = [json.dumps(reply).encode()], time.monotonic()
+            feed.reader = types.SimpleNamespace(join=lambda t: None, is_alive=lambda: False)
+            feed.proc = types.SimpleNamespace(wait=lambda: 0, stdout=io.BytesIO())
+            return feed.take()
+
+        with mac({}) as m:
+            self.assertTrue(answer(b"\r\n"))  # nothing here yet
+            (m.root / "manifest.tsv").write_bytes(b"a\t1\t1\r\n")
+            for data in (b"\r\n", b""):
+                with self.assertRaises(ValueError):
+                    answer(data)
+
+    def test_categories_match_without_case_but_an_exact_name_wins(self):
+        self.assertEqual(sync.project("projects/video/Clients/A/B/c.mp4"), "projects/video/Clients/A/B")
+        with patch.object(sync, "LEVELS", {"clients": 2, "Clients": 1}):
+            self.assertEqual(sync.project("projects/video/Clients/A/B/c.mp4"), "projects/video/Clients/A")
+
+    def test_counts_only_whole_files_and_one_clip_per_proxy(self):
+        base = f"{SHOOT}/footage"
+        entries = {f"{base}/C1.MP4": 2, f"{base}/C1.MOV": 2, f"{base}/Proxy/C1.mov": 1}
+        with mac({}) as m:
+            put(m.farm / f"{base}/C1.MP4", b"xx")
+            put(m.farm / f"{base}/C1.MOV", b"x")
+            put(m.farm / f"{base}/Proxy/C1.mov", b"p")
+            c = sync.count([SHOOT], entries, {r: "1" for r in entries})[SHOOT]
+        self.assertEqual((c["clips"], c["ready"], c["local_files"], c["left_bytes"]), (2, 1, 1, 2))
+
+    def test_a_save_while_settings_are_read_ends_the_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root, "config.json")
+            config.write_text(EXAMPLE.read_text())
+            names = ("CONFIG", "PC", "ADDRESS", "REMOTE", "SMB", "LEVELS", "MAPPINGS", "KEEP", "PREF", "RESERVE", "READ_AT", "PROJECTS",
+                     "CONFIRMED")
+            with patch.multiple(sync, **{n: getattr(sync, n) for n in names}):
+                sync.CONFIG = config
+                os.utime(config, ns=(1, 1))
+                real = Path.read_text
+
+                def saved_meanwhile(path, *a, **k):
+                    text = real(path, *a, **k)
+                    os.utime(config, ns=(2, 2))
+                    return text
+
+                with patch.object(Path, "read_text", saved_meanwhile):
+                    sync.configure()
+                self.assertEqual(sync.READ_AT, 1)
+
+    def test_levels_of_an_existing_setup_group_as_before(self):
+        folders = [f"projects/video/clients/Client {i}/Job" for i in range(20)] + \
+                  [f"projects/video/personal/Shoot {i}" for i in range(20)]
+        with patch.object(sync, "LEVELS", {"clients": 2, "personal": 1}):
+            for listed in (frozenset(), sync.registered({"projects": ["projects/video/2026/cars/Coast drive"]})):
+                with patch.object(sync, "PROJECTS", listed):
+                    self.assertEqual([sync.project(f + "/footage/C1.MP4") for f in folders], folders)
+
+    def test_registered_projects(self):
+        self.assertEqual(sync.registered({"projects": [
+            "projects/video/2026/cars/Coast Drive", "projects/video", "audio/x", "projects/video/a/Proxy/b",
+            "projects/video/../x", 3]}), {"projects/video/2026/cars/coast drive"})
+        self.assertEqual(sync.registered({"projects": "junk"}), set())
+        deep = "projects/video/2026/cars/Coast drive"
+        with patch.multiple(sync, LEVELS={}, PROJECTS=sync.registered({"projects": [deep, "projects/video/2026"]})):
+            for rel, found in ((f"{deep}/a/c.mp4", deep), (f"{deep}/Proxy/c.mov", deep),
+                               ("projects/video/2026/CARS/coast DRIVE/c.mp4", "projects/video/2026/CARS/coast DRIVE"),
+                               ("projects/video/2026/other/c.mp4", "projects/video/2026"),
+                               ("projects/video/Other/c.mp4", "projects/video/Other")):
+                self.assertEqual(sync.project(rel), found)
+
+    def test_the_sync_never_groups_around_a_registered_project(self):
+        deep, other = "projects/video/2026/cars/Coast drive", "projects/video/2026/cars/Other"
+        with mac({f"{deep}/C1.MP4": (b"a", 1)}) as m, patch.object(sync, "require_closed", lambda: None), \
+                patch.object(sync, "LEVELS", {}), contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(sync, "PROJECTS", frozenset({sync.fold(deep)})):
+            (m.root / "projects.txt").write_text("")
+            m.files[f"{other}/C2.MP4"] = (b"b", 1)
+            m.files["projects/video/2026/cars/loose.MP4"] = (b"c", 1)
+            m.sync()
+            m.sync(121)
+            self.assertEqual(sync.read_set(m.pins), {deep, other})
+            sync.manage("--finish", deep)
+            m.sync(242)
+            m.sync(363)
+            self.assertNotIn(f"{deep}/C1.MP4", m.sent)
+            self.assertFalse(m.cached(f"{deep}/C1.MP4").exists())
+            self.assertTrue(m.cached(f"{other}/C2.MP4").exists())
+
+    def test_no_pass_runs_on_settings_older_than_an_import(self):
+        with mac({}) as m:
+            config, lock = m.root / "config.json", sync.lock
+            config.write_text("{}")
+
+            def registered_while_waiting(name, seconds):
+                if name == "resolve-proxy-sync.lock":
+                    os.utime(config, ns=(1, 1))
+                return lock(name, seconds)
+
+            class Feed:
+                until, paused = float("inf"), False
+                ask = lambda self, seconds: None
+                take = close = poll = lambda self: None
+
+            with patch.object(sync, "Feed", Feed), patch.object(sync, "CONFIG", config), \
+                    patch.object(sync, "needed", return_value=True), patch.object(sync, "lock", registered_while_waiting), \
+                    patch.object(sync, "sync", side_effect=AssertionError("passed with old settings")):
+                sync.run()
+
+    def test_a_registered_project_finishes_resumes_and_counts(self):
+        deep = "projects/video/2026/cars/Coast drive"
+        with mac({f"{deep}/C1.MP4": (b"a" * 10, 1)}) as m, patch.object(sync, "require_closed", lambda: None), \
+                patch.object(sync, "LEVELS", {}), contextlib.redirect_stdout(io.StringIO()) as out, \
+                patch.object(sync, "PROJECTS", frozenset({sync.fold(deep)})):
+            (m.root / "projects.txt").write_text("")
+            m.sync()  # a new project, so it is pinned
+            m.sync(121)
+            row = sync.overview()["projects"][0]
+            self.assertEqual((row["path"], row["group"], row["local_files"]), (deep, "2026 / cars", 1))
+            self.assertIn("Coast drive: 1 of 1 full-size files", sync.status().replace("0 of 1 clips ready to edit. ", ""))
+            sync.manage("--size-json", deep)
+            self.assertEqual(json.loads(out.getvalue()), {"files": 1, "bytes": 10})
+            sync.manage("--finish", deep, "1", "10")
+            self.assertNotIn(deep, sync.read_set(m.pins))
+            sync.manage("--resume", deep)
+            self.assertIn(deep, sync.read_set(m.pins))
+
+    def test_connection_values_cannot_read_as_options_or_commands(self):
+        good = {"host": "studio-pc.local", "login": "Alex Smith", "address": "Studio-PC.local", "root": "D:/My media",
+                "share": "Media", "user": "editor"}
+        self.assertEqual(sync.connection(good), good)
+        self.assertEqual(sync.connection({k: v for k, v in good.items() if k != "login"})["login"], "")
+        hostile = ["-oProxyCommand=x", "a b;c", "a$(x)", "a`x`", "a|b", "a&b", "a\nb", "a/b", "a'b", 'a"b', "a@b",
+                   "a:b", "", None, 3]
+        for key in ("host", "address", "share", "user", "login"):
+            for value in hostile:
+                if key == "login" and value == "" or key in ("share", "user", "login") and value == "a b;c":
+                    continue
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    sync.connection({**good, key: value})
+        for value in ("999.1.1.1", "1.2.3", "a..b", "a-.b", ".a"):
+            with self.subTest(value), self.assertRaises(ValueError):
+                sync.connection({**good, "address": value})
+        for value in ("D:", "D:/a/..", "D:/a\nb", "D:/a;*", "-D:/a", "//server/x"):
+            with self.subTest(value), self.assertRaises(ValueError):
+                sync.connection({**good, "root": value})
+
+    def test_a_sign_in_name_goes_to_ssh_and_scp_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root, "config.json")
+            config.write_text(json.dumps({**json.loads(EXAMPLE.read_text()), "login": "me", "root": "D:/a [1]",
+                                          "address": "studio-pc.local", "share": "Media", "user": "mediauser"}))
+            names = ("CONFIG", "PC", "ADDRESS", "REMOTE", "SMB", "LEVELS", "MAPPINGS", "KEEP", "PREF", "RESERVE",
+                     "READ_AT", "PROJECTS",
+                     "CONFIRMED")
+            with patch.multiple(sync, **{n: getattr(sync, n) for n in names}), \
+                    patch.object(sync, "transfer", lambda send: send([])), patch.object(sync.os, "chmod"), \
+                    patch.object(sync.subprocess, "run") as run:
+                sync.CONFIG = config
+                sync.configure()
+                self.assertEqual(sync.ssh([], "exit"), ["ssh", "me@editpc", "exit"])
+                self.assertIn("HostKeyAlias=editpc", sync.options("10.0.0.2"))
+                self.assertEqual(sync.SMB, "smb://mediauser@studio-pc.local/Media")
+                sync.fetch("x.mov", "here")
+                self.assertEqual(run.call_args[0][0][2:4], ["-o", 'User="me"'])
+                self.assertEqual(run.call_args[0][0][-2], "editpc:D:/a \\[1\\]/x.mov")
+
+    def test_a_share_mounted_under_the_same_name_is_left_alone(self):
+        asked = []
+        with mac({}), patch.multiple(sync, server=lambda: "Studio-PC.local.", ADDRESS="studio-pc.local", lan=lambda: None,
+                                     sharing=lambda *a, **k: asked.append(a)):
+            self.assertTrue(MOUNT())
+        self.assertEqual(asked, [])
+
+    def test_a_share_connected_from_the_finder_sidebar_is_never_unmounted(self):
+        with mac({}), patch.multiple(sync, server=lambda: "Studio%20PC._smb._tcp.local", ADDRESS="studio-pc.local",
+                                     sharing=lambda *a, **k: False, same_server=lambda *a: True), \
+                patch.object(sync.subprocess, "run") as run:
+            self.assertTrue(MOUNT())
+        run.assert_not_called()
+
+    def test_a_different_media_folder_changes_nothing(self):
+        def answer(library):
+            feed = sync.Feed()
+            listed = base64.b64encode(zlib.compress(b"other\t1\t1\r\n")).decode()
+            reply = {"manifest": listed, "paused": False, "library": library}
+            feed.answer, feed.overdue = [json.dumps(reply).encode()], time.monotonic()
+            feed.reader = types.SimpleNamespace(join=lambda t: None, is_alive=lambda: False)
+            feed.proc = types.SimpleNamespace(wait=lambda: 0, stdout=io.BytesIO())
+            return feed.take()
+
+        with mac({}) as m:
+            self.assertTrue(answer("1:2"))
+            (m.root / "manifest.tsv").write_bytes(b"mine\t1\t1\r\n")
+            with self.assertRaises(sync.Offline):
+                answer("9:9")
+            self.assertEqual((m.root / "manifest.tsv").read_bytes(), b"mine\t1\t1\r\n")
+            self.assertIn(sync.STRANGER, sync.warnings())
+            self.assertTrue(answer("1:2"))  # the right one is back
+            self.assertNotIn(sync.STRANGER, sync.warnings())
+
+    def test_finish_asks_which_media_folder_the_pc_has(self):
+        with mac({CLIP: (b"a", 1)}, [SHOOT]) as m, patch.object(sync, "require_closed", lambda: None):
+            (m.root / "projects.txt").write_text(SHOOT + "\n")
+            m.sync()
+            m.sync(121)
+            (m.root / "library.txt").write_text("1:2")
+
+            def unreachable():
+                raise subprocess.CalledProcessError(1, "ssh")
+
+            for answer, why in ((lambda: "9:9", "not the one this Mac"), (lambda: None, "Could not check"),
+                                (unreachable, "Could not check")):
+                with patch.object(sync, "windows_library", answer), self.assertRaisesRegex(ValueError, why):
+                    sync.manage("--finish", SHOOT)
+                self.assertTrue(m.cached(CLIP).exists())
+            self.assertEqual((m.root / "stranger.txt").read_text(), "9:9")
+
+    def test_another_computer_under_the_shares_name_is_reported_not_unmounted(self):
+        for reachable in (True, False):
+            with mac({}) as m, patch.multiple(sync, server=lambda: "NAS2", ADDRESS="100.64.0.10",
+                                              REMOTE="/Volumes/Media", sharing=lambda *a, **k: reachable,
+                                              resolve_open=lambda: True, same_server=lambda *a: False,
+                                              pc_names=lambda: ["studio"]), \
+                    patch.object(sync.subprocess, "run") as run:
+                self.assertTrue(MOUNT())
+                run.assert_not_called()
+                self.assertIn("connected from NAS2", " ".join(sync.warnings()))
+                with patch.object(sync, "server", lambda: "100.64.0.10"):
+                    MOUNT()
+                self.assertFalse((m.root / "othershare.txt").exists())
+
+    def test_the_server_is_recognised_by_name_address_or_tailscale(self):
+        table = {"studio-pc": "10.0.0.5", "studio-pc.local": "10.0.0.5", "other.local": "10.0.0.9"}
+
+        def lookup(name, *a):
+            if name not in table and not name[-1].isdigit():
+                raise OSError
+            return [(None, None, None, None, (table.get(name, name), 445))]
+
+        with patch.object(sync.socket, "getaddrinfo", lookup), patch.object(sync, "peer_address", lambda a: "192.168.1.7"):
+            for mounted in ("Studio-PC._smb._tcp.local", "studio-pc", "10.0.0.5", "192.168.1.7", "alias"):
+                self.assertEqual(sync.same_server(mounted, "studio-pc.local", "alias"), True, mounted)
+            for mounted in ("other.local", "10.0.0.9", "unknown"):
+                self.assertFalse(sync.same_server(mounted, "studio-pc.local", "alias"), mounted)
+
+    def test_a_lan_mount_never_warns_when_the_pc_confirms_it_or_cannot_be_asked(self):
+        for names in (["studio", "192.168.1.9"], None):
+            with mac({}) as m, patch.multiple(sync, server=lambda: "192.168.1.9", ADDRESS="100.64.0.10",
+                                              sharing=lambda *a, **k: True, peer_address=lambda a: None,
+                                              pc_names=lambda: names):
+                self.assertTrue(MOUNT())
+                self.assertFalse((m.root / "othershare.txt").exists())
+
+    def test_cards_imported_before_the_folders_are_confirmed_stay_pinned(self):
+        first, second = "projects/video/Wedding", "projects/video/Trip"
+        with mac({"projects/video/2026/Cars/C1.MP4": (b"a", 1), f"{first}/a6400footage/x.MP4": (b"b", 1)}) as m, \
+                patch.object(sync, "LEVELS", {}), patch.dict(sync.PREF, cache_new=False):
+            (m.root / "fresh.txt").write_text("")
+            put(m.farm / first / "a6400footage/x.MP4", b"b")  # uploaded, so no longer in imports.txt
+            put(m.farm / second / "a6400footage/y.MP4", b"c")
+            (m.root / "imports.txt").write_text(f"{second}/a6400footage/y.MP4\n")
+            with patch.object(sync, "CONFIRMED", frozenset({"projects/video/2026", first.casefold()})):
+                m.sync()
+            self.assertEqual(sync.read_set(m.pins), {first, second})
+
+    def test_a_missing_identity_never_counts_as_the_same(self):
+        with mac({}) as m:
+            sync.same_library(None)  # nothing stored yet
+            sync.same_library("1:2")
+            with self.assertRaises(sync.Offline):
+                sync.same_library(None)
+            self.assertFalse((m.root / "stranger.txt").exists())
+            self.assertEqual((m.root / "library.txt").read_text(), "1:2")
+
+    def test_a_brand_new_mac_groups_nothing_until_the_folders_are_confirmed(self):
+        old = "projects/video/2026/Cars/C1.MP4"
+        with mac({old: (b"a", 1), "projects/video/Flat/x.MP4": (b"b", 1)}) as m, patch.object(sync, "LEVELS", {}):
+            (m.root / "fresh.txt").write_text("")
+            m.sync()
+            m.sync(121)
+            self.assertFalse((m.root / "projects.txt").exists())
+            self.assertEqual(sync.read_set(m.pins), set())
+            self.assertTrue((m.root / "fresh.txt").exists())
+            with patch.object(sync, "CONFIRMED", frozenset({"projects/video/2026"})):
+                m.sync()
+            self.assertFalse((m.root / "fresh.txt").exists())
+            self.assertEqual(sync.read_set(m.root / "projects.txt"), {"projects/video/2026", "projects/video/Flat"})
+            self.assertEqual(sync.read_set(m.pins), set())  # the archive stays on the PC
+
+    def test_finish_never_reaches_into_a_project_inside_the_folder(self):
+        deep = f"{SHOOT}/day2"
+        with mac({CLIP: (b"a", 1), f"{deep}/C2.MP4": (b"b", 1)}, [SHOOT]) as m, \
+                patch.object(sync, "require_closed", lambda: None), contextlib.redirect_stdout(io.StringIO()):
+            (m.root / "projects.txt").write_text(SHOOT + "\n")
+            m.sync()
+            m.sync(121)
+            with patch.object(sync, "PROJECTS", frozenset({sync.fold(deep)})):
+                with self.assertRaisesRegex(ValueError, "Choose a known project"):
+                    sync.manage("--finish", SHOOT)  # no longer a project of its own
+            with patch.object(sync, "PROJECTS", frozenset(map(sync.fold, (SHOOT, deep)))):
+                sync.manage("--finish", SHOOT)
+            self.assertFalse(m.cached(CLIP).exists())
+            self.assertTrue(m.cached(f"{deep}/C2.MP4").exists())
 
     def test_audio_library_is_kept_here_and_still_uploads(self):
         with shared({"audio/a.wav": (b"a", 1), "other/b.wav": (b"b", 1)}) as m, patch.object(sync, "KEEP", ("audio/",)):

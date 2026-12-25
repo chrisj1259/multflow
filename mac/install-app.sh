@@ -1,34 +1,51 @@
 #!/bin/zsh
-# Install or update FileFlow for this user: scripts, LaunchAgent and app.
+# Install or update multflow for this user: scripts, LaunchAgents and the menu bar app.
 # Needs config.json first (see config.example.json). Replaced files go to a backup folder.
 set -eu
 cd "${0:A:h}"
-app="$HOME/Applications/FileFlow.app"
+app="$HOME/Applications/multflow.app"
 bin="$HOME/.local/bin"
 agents="$HOME/Library/LaunchAgents"
-label=local.fileflow.sync
-backup="$HOME/Library/Application Support/FileFlow/backup-$(date +%Y%m%d-%H%M%S)"
+label=local.multflow.sync
+menu=local.multflow.app
+backup="$HOME/Library/Application Support/multflow/backup-$(date +%Y%m%d-%H%M%S)"
 /usr/bin/python3 -I resolve-proxy-sync.py --active >/dev/null   # stops here if the settings are bad
-if pgrep -f "$app/Contents/MacOS/applet" >/dev/null; then
-    print -u2 'Close FileFlow before installing.'
-    exit 1
-fi
+idle() {
+    if pgrep -f "$app/Contents/MacOS/applet" >/dev/null || pgrep -f "$bin/card-import.py --import" >/dev/null ||
+       pgrep -f "$bin/resolve-proxy-sync.py --finish" >/dev/null; then
+        print -u2 'multflow is busy. Let it finish, then install again.'
+        exit 1
+    fi
+}
+idle
 mkdir -p "$HOME/Applications" "$bin" "$agents" "$backup"
 
 # Build everything that can fail before touching the running sync.
 new="$(mktemp -d)"
-osacompile -o "$new/FileFlow.app" FileFlow.applescript
-plutil -replace CFBundleIdentifier -string local.fileflow.app "$new/FileFlow.app/Contents/Info.plist"
-# Our icon. Assets.car holds the default script icon and would win over it.
-cp FileFlow.icns "$new/FileFlow.app/Contents/Resources/applet.icns"
-rm -f "$new/FileFlow.app/Contents/Resources/Assets.car"
-plutil -remove CFBundleIconName "$new/FileFlow.app/Contents/Info.plist" 2>/dev/null || true
-plutil -replace LSUIElement -bool true "$new/FileFlow.app/Contents/Info.plist"   # no Dock icon for a notification
-codesign --force --sign - "$new/FileFlow.app"
-codesign --verify "$new/FileFlow.app"
-cp "$label.plist" "$new/"
+mkdir -p "$new/multflow.app/Contents/MacOS" "$new/multflow.app/Contents/Resources"
+swiftc -O -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos14.0" \
+    -o "$new/multflow.app/Contents/MacOS/multflow" *.swift
+cp multflow.icns "$new/multflow.app/Contents/Resources/"
+plutil -create xml1 "$new/multflow.app/Contents/Info.plist"
+for key value in \
+    CFBundleIdentifier local.multflow.app CFBundleName multflow CFBundleExecutable multflow \
+    CFBundleIconFile multflow CFBundlePackageType APPL CFBundleShortVersionString 1.0 CFBundleVersion 1 \
+    LSMinimumSystemVersion 14.0 \
+    NSRemovableVolumesUsageDescription 'multflow copies footage from your camera cards.' \
+    NSNetworkVolumesUsageDescription 'multflow checks that the shared media folder is connected.'; do
+    plutil -insert "$key" -string "$value" "$new/multflow.app/Contents/Info.plist"
+done
+plutil -insert LSUIElement -bool true "$new/multflow.app/Contents/Info.plist"   # menu bar only, no Dock icon
+codesign --force --sign - "$new/multflow.app"
+codesign --verify "$new/multflow.app"
+cp "$label.plist" "$menu.plist" "$new/"
+plutil -replace ProgramArguments -json '[]' "$new/$menu.plist"
+plutil -insert ProgramArguments.0 -string "$app/Contents/MacOS/multflow" "$new/$menu.plist"
 plutil -replace ProgramArguments -json '[]' "$new/$label.plist"
 plutil -insert ProgramArguments.0 -string "$bin/resolvemedia-mount.sh" "$new/$label.plist"
+
+idle   # building takes a while: something may have started since
+[[ ! -e "$agents/$menu.plist" ]] || cp -p "$agents/$menu.plist" "$backup/"
 
 # Stop every agent that runs this sync, whatever its label, so two never run side by side.
 for plist in "$agents"/*.plist(N); do
@@ -36,17 +53,21 @@ for plist in "$agents"/*.plist(N); do
     launchctl bootout "gui/$UID/$(plutil -extract Label raw "$plist")" 2>/dev/null || true
     mv "$plist" "$backup/"
 done
-for script in resolve-proxy-sync.py resolvemedia-mount.sh; do
+launchctl bootout "gui/$UID/$menu" 2>/dev/null || true
+pkill -f "$app/Contents/MacOS/multflow" || true   # a copy opened by hand
+for script in resolve-proxy-sync.py card-import.py resolvemedia-mount.sh; do
     [[ ! -e "$bin/$script" ]] || cp -p "$bin/$script" "$backup/"
     install -m 755 "$script" "$bin/$script"
 done
 [[ ! -e "$app" ]] || mv "$app" "$backup/"
 
-mv "$new/FileFlow.app" "$app"
-mv "$new/$label.plist" "$agents/"
-for try in {1..30}; do   # a stopping agent needs a moment to leave
-    launchctl bootstrap "gui/$UID" "$agents/$label.plist" 2>/dev/null && break
-    (( try < 30 )) || { print -u2 "Could not start the sync. Previous files: $backup"; exit 1 }
-    sleep 1
+mv "$new/multflow.app" "$app"
+mv "$new/$label.plist" "$new/$menu.plist" "$agents/"
+for agent in "$label" "$menu"; do
+    for try in {1..30}; do   # a stopping agent needs a moment to leave
+        launchctl bootstrap "gui/$UID" "$agents/$agent.plist" 2>/dev/null && break
+        (( try < 30 )) || { print -u2 "Could not start $agent. Previous files: $backup"; exit 1 }
+        sleep 1
+    done
 done
 print "Installed. Previous files: $backup"
