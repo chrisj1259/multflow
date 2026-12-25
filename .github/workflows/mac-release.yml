@@ -6,8 +6,6 @@ on:
       - '.github/workflows/mac-release.yml'
       - 'mac/**'
       - 'tools/*mac-*.swift'
-  push:
-    tags: ['v*']
 
 permissions:
   contents: read
@@ -15,30 +13,16 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    outputs:
-      publish: ${{ steps.package.outputs.publish }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Test the macOS scripts
         run: |
           export HOME="$(mktemp -d)"
           python3 -m unittest discover -s mac
       - name: Build the universal macOS installer
-        id: package
-        env:
-          MULTFLOW_UPDATE_PRIVATE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MULTFLOW_UPDATE_PRIVATE_KEY || '' }}
         run: |
-          version=0.0.0
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          fi
-          if [[ -n "$MULTFLOW_UPDATE_PRIVATE_KEY" && "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          else
-            ephemeral_key="$(swift tools/sign-mac-release.swift generate)"
-            export MULTFLOW_UPDATE_PRIVATE_KEY="$ephemeral_key"
-          fi
-          mac/package-release.sh "$version" "$RUNNER_TEMP/dist"
+          test_key="$(swift tools/sign-mac-release.swift generate)"
+          MULTFLOW_UPDATE_PRIVATE_KEY="$test_key" mac/package-release.sh 0.0.0 "$RUNNER_TEMP/dist"
       - name: Verify the update and installer
         run: |
           /usr/bin/ditto -x -k "$RUNNER_TEMP/dist/multflow-macos.zip" "$RUNNER_TEMP/unpacked"
@@ -49,26 +33,3 @@ jobs:
           public_key="$(plutil -extract MultflowUpdatePublicKey raw "$app/Contents/Info.plist")"
           swiftc -parse-as-library mac/Updates.swift tools/test-mac-update.swift -o "$RUNNER_TEMP/test-mac-update"
           "$RUNNER_TEMP/test-mac-update" "$RUNNER_TEMP/dist/multflow-macos-update.json" "$RUNNER_TEMP/dist/multflow-macos.zip" "$public_key"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: multflow-macos
-          path: ${{ runner.temp }}/dist/
-          if-no-files-found: error
-
-  release:
-    if: needs.build.outputs.publish == 'true'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: multflow-macos
-          path: dist
-      - name: Publish installer and signed update manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" dist/multflow-macos.zip dist/multflow-macos-update.json \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

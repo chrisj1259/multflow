@@ -12,7 +12,7 @@ gh release create "v$version" "$release_dir/multflow-macos.zip" "$release_dir/mu
   --target "$(git rev-parse HEAD)" --generate-notes
 ```
 
-For CI publishing, configure the same key as the repository Actions secret `MULTFLOW_UPDATE_PRIVATE_KEY` before pushing a release tag. Without that secret, Actions builds and verifies a test artifact, and the locally signed files are used for publishing.
+GitHub Actions builds and verifies a test installer for changes to the macOS release files. Published releases use the local signing key.
 
 To create a key for a new distribution, use `swift tools/sign-mac-release.swift generate`. Keep a secure backup. Existing installs trust the public key embedded in their app. Changing the key requires installing a fresh release manually.
 
