@@ -10,7 +10,7 @@
 
 Plug a camera card into your Mac laptop. multflow copies the clips, checks them and uploads them to your desktop, a Windows PC or another Mac. Proxies are made there and come back by themselves. Your media stays on your own machines, and it works with the free version of Resolve.
 
-> **Status: early.** It runs on one real setup so far (Windows 11 with an NVIDIA card, Apple Silicon Mac, free Resolve 21). A Mac as the desktop is new and experimental. Setup is manual and expects you to be comfortable with a terminal.
+> **Status: early.** It runs on one real setup so far (Windows 11 with an NVIDIA card, Apple Silicon Mac, free Resolve 21). A Mac as the desktop, or a Windows PC as the editing computer, is new and experimental. Setup is manual and expects you to be comfortable with a terminal.
 
 ## Features
 
@@ -57,7 +57,9 @@ Your network and footage will change these numbers. Uploading the originals stil
 
 You need a Mac laptop on macOS 14 or later with the Xcode command line tools, and a desktop: a Windows PC with an NVIDIA GPU, or another Mac (experimental).
 
-1. [Set it up](docs/setup.md), or [with a Mac as the desktop](docs/setup-mac-storage.md)
+The editing computer can also be a Windows PC instead of a Mac. That is experimental, has no app, and Resolve on Windows has not been tested with it.
+
+1. [Set it up](docs/setup.md), or [with a Mac as the desktop](docs/setup-mac-storage.md). Editing on Windows: [Windows editor setup](docs/setup-windows-editor.md)
 2. [Edit a shoot](docs/workflow.md)
 3. [How it works, and what we learned about Resolve](docs/how-it-works.md)
 
@@ -65,6 +67,7 @@ You need a Mac laptop on macOS 14 or later with the Xcode command line tools, an
 
 - The desktop must be on and reachable to open a project. There is no offline editing.
 - Open a project on one computer at a time.
+- A Windows editing computer has no app: you copy cards with Explorer and use commands for status and finishing.
 - On a Windows PC, proxies need an NVIDIA GPU (NVENC) for now.
 - `.mkv` and `.webm` files import, but get no proxies.
 - Files imported into Resolve from outside the shared folder, such as Downloads, stay on that computer.
@@ -80,6 +83,12 @@ You need a Mac laptop on macOS 14 or later with the Xcode command line tools, an
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File pc\test-proxyjob.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File pc\test-ingest.ps1
+```
+
+On Windows, for a Windows editing computer:
+
+```powershell
+python -X utf8 -m unittest discover -s windows-editor
 ```
 
 ---

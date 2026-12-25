@@ -4,6 +4,8 @@
 
 The storage Mac keeps the media, shares it, runs Resolve's Project Server and makes the proxies. This page replaces sections 1 and 2 of the [normal setup](setup.md). The examples use `/Users/you/ResolveMedia` as the media folder. **Back up your Resolve preferences and project library first.**
 
+If your editing computer is a Windows PC (experimental), do sections 1 and 3 here, then follow [Windows editor setup](setup-windows-editor.md). The storage Mac's Mapped Mount is then `C:\Users\you\ResolveLocal`.
+
 ## 1. Prepare the storage Mac
 
 1. Install the command line tools with `xcode-select --install`, then `brew install ffmpeg zstd` from [Homebrew](https://brew.sh).
