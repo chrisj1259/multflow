@@ -206,10 +206,18 @@ class Job:
     def paths_in(self, text):
         prefixes = "|".join((re.escape(self.root) + "/", "/Volumes/" + re.escape(self.share) + "/",
                              r"/Users/[^/\x00-\x1f]+/ResolveLocal/"))
-        found = re.finditer(rf'(?i)(?:{prefixes})([^\x00-\x1f"<>|*?]{{1,400}}?\.(?:mp4|mov|mxf|m4v|mts|avi))', text)
+        # a Windows editing computer: C:\Users\<name>\ResolveLocal\ or \\<server>\<share>\
+        name = r'[^\\/\x00-\x1f"<>|*?]+'
+        windows = (rf"[A-Z]:[\\/]Users[\\/]{name}[\\/]ResolveLocal[\\/]|"
+                   rf"\\\\{name}[\\/]{re.escape(self.share)}[\\/]")
+        found = re.finditer(rf'(?i)(?:(?P<windows>{windows})|{prefixes})'
+                            r'(?P<rest>[^\x00-\x1f"<>|*?]{1,400}?\.(?:mp4|mov|mxf|m4v|mts|avi))', text)
         inside = os.path.realpath(self.root) + os.sep
         for m in found:
-            path = os.path.normpath(os.path.join(self.root, m.group(1).lstrip("/")))
+            rest = m["rest"]
+            if m["windows"]:   # only then: a Mac file name may hold a backslash
+                rest = rest.replace("\\", "/")
+            path = os.path.normpath(os.path.join(self.root, rest.lstrip("/")))
             parts = os.path.relpath(path, self.root).split(os.sep)
             if (os.path.realpath(path).startswith(inside) and not os.path.islink(path)
                     and not any(p.casefold() == "proxy" or bad_name(p) for p in parts)):

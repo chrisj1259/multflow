@@ -23,6 +23,10 @@ A LaunchAgent runs `resolve-proxy-sync.py`, which asks the PC to answer when som
 - The share itself uses the direct route at home when the PC allows it. multflow never switches it while Resolve is open or a file is in use, unless the connection is already dead.
 - A resumed file must match the PC's SHA-256 before it is used.
 
+## On a Windows editing computer
+
+Experimental. The same `resolve-proxy-sync.py` runs from a scheduled task of the signed-in person, not elevated, every 2 minutes. There is no mounted drive: links in `C:\Users\you\ResolveLocal` point at `\\<address>\<share>`, using the share login saved in Windows. They are real symbolic links, so Developer Mode must be on. The storage computer also reads these Windows paths in timeline backups.
+
 ## What we learned about Resolve 21
 
 - Proxies in a `Proxy` folder beside the source link by themselves, even for clips already in a project.

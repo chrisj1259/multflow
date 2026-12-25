@@ -2,6 +2,8 @@
 
 Is your desktop a Mac too? Start with [Setup with a Mac as the storage computer](setup-mac-storage.md).
 
+Editing on a Windows PC instead of a Mac (experimental)? Do sections 1 and 2, then follow [Windows editor setup](setup-windows-editor.md).
+
 You need a Windows PC with an NVIDIA GPU and a Mac on macOS 14 or later. The examples use `D:\Media` on the PC and `~/ResolveLocal` on the Mac. **Back up your Resolve preferences and project library first.**
 
 ## 1. Connect the two computers
@@ -120,6 +122,8 @@ This is what stops relinking. On each computer open **Preferences → System →
 | PC | `D:\Media\projects` | `/Volumes/ResolveMedia/projects` |
 
 Restart Resolve on both. Check the PC with `check-mapping.ps1`.
+
+With a Windows editing computer, the PC maps `D:\Media` to `C:\Users\you\ResolveLocal` instead. See [Windows editor setup](setup-windows-editor.md#3-join-the-folders-in-resolve).
 
 ## 5. Try it
 
