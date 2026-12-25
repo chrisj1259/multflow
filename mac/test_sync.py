@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.parse
 from unittest.mock import patch
 import zlib
 
@@ -34,6 +36,7 @@ sync.CONFIG, sync.LOG, sync.FARM = SAFE / "config.json", str(SAFE / "log"), str(
 FAIL = subprocess.CalledProcessError(1, "ssh")
 MOUNT = sync.mount  # mac() replaces it, as STREAM below
 STREAM = sync.stream  # mac() replaces it
+HASHES, STABLE = sync.windows_hashes, sync.windows_stable  # mac() replaces them
 CLIP = "projects/video/personal/Shoot 1/footage/C1.MP4"
 SHOOT = "projects/video/personal/Shoot 1"
 
@@ -494,7 +497,7 @@ def shared(files=(), pins=()):
     with mac({"readme.txt": (b"x", 1), **dict(files)}, pins) as m:
         m.pc, m.notes = m.root / "pc", []
         m.pc.mkdir()
-        local = lambda opts, command: ["/bin/sh", "-c", command.replace("python -I", "/usr/bin/python3 -I", 1)]
+        local = lambda opts, command: ["/bin/sh", "-c", command]
         with patch.multiple(sync, PC=f"x:{m.pc}/", ssh=local, QUIET=0, notify=m.notes.append, MAPPINGS={}):
             yield m
 
@@ -511,6 +514,75 @@ def tree(folder):
 
 class UploadTest(unittest.TestCase):
     SONG = SHOOT + "/music/song [1].wav"
+
+    def test_a_mac_storage_computer_answers_every_question(self):
+        with shared() as m:
+            song = put(m.pc / "s/a b.wav", b"song")
+            os.utime(song, ns=(1600000000123456789, 1600000000123456789))
+            ticks = 16000000001234567 + 621355968000000000
+            listed = f"s/a b.wav\t4\t{ticks}\r\n".encode()
+            put(m.pc / ".manifest.tsv", listed)
+
+            name = subprocess.check_output(["/usr/sbin/scutil", "--get", "ComputerName"], text=True).strip()
+            names = sync.pc_names()
+            self.assertIn(name, names)
+            mounted = urllib.parse.quote(name) + "._smb._tcp.local"
+            self.assertTrue(sync.same_server(mounted, "studio-pc.local", "alias", names))
+
+            device = subprocess.check_output(["/usr/bin/stat", "-f", "%Sd", str(m.pc)], text=True).strip()
+            info = plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", "info", "-plist", device]))
+            library = sync.windows(sync.IDENTIFY, [])["library"]
+            self.assertEqual(library, f"{info['VolumeUUID']}:{os.stat(sync.PC.partition(':')[2]).st_ino}")
+            self.assertEqual(sync.windows(sync.IDENTIFY, [])["library"], library)
+
+            put(m.pc / ".activity", b"copying 2")
+            feed = sync.Feed()
+            feed.ask(0)
+            self.assertTrue(feed.take())
+            self.assertTrue(feed.paused)
+            self.assertEqual(sync.MANIFEST.read_bytes(), listed)
+            self.assertEqual((m.root / "library.txt").read_text(), library)
+
+            got = m.root / "got"
+            self.assertTrue(STREAM("s/a b.wav", got, lambda: False, []))
+            self.assertEqual(got.read_bytes(), b"song")
+            self.assertEqual(HASHES(["s/a b.wav"]), {"s/a b.wav": hashlib.sha256(b"song").hexdigest()})
+            self.assertEqual(STABLE(["s/a b.wav", "s/gone.wav"]), {"s/a b.wav": f"4\t{ticks}"})
+
+    def test_a_mac_without_a_volume_name_or_an_address_of_its_own(self):
+        broken = "import subprocess\ndef run(*a, **k): raise OSError\nsubprocess.run = run\n"
+        with shared() as m:
+            self.assertIsNone(sync.windows(broken + sync.IDENTIFY, [])["library"])
+            lost = "import socket\ndef f(n): raise OSError\nsocket.gethostbyname_ex = f\n"
+            names = sync.windows(lost + sync.WHO + "import json\nprint(json.dumps(names()))\n", [])
+            self.assertEqual(len(names), 2)  # hostname and ComputerName
+
+    def test_a_mac_leaves_out_files_still_being_written(self):
+        with shared() as m:
+            for name in ("old.wav", "open.wav", "new.wav"):
+                put(m.pc / name, b"x")
+            with open(m.pc / "open.wav", "ab"):
+                for name in ("old.wav", "open.wav"):
+                    os.utime(m.pc / name, (1600000000, 1600000000))
+                self.assertEqual(list(STABLE(["old.wav", "open.wav", "new.wav"])), ["old.wav"])
+
+    def test_a_file_appearing_during_an_upload_is_not_replaced(self):
+        with shared() as m:
+            put(m.farm / "s/a.wav", b"mine")
+
+            def appears():
+                put(m.pc / "s/a.wav", b"theirs")
+                return False
+
+            self.assertEqual(sync.upload("s/a.wav", appears, [])["status"], "conflict")
+            self.assertEqual(tree(m.pc), {"s/a.wav": b"theirs"})
+
+    def test_a_disk_without_hard_links_still_takes_uploads(self):
+        exfat = "import errno, os\ndef link(*a): raise OSError(errno.ENOTSUP, 'no links')\nos.link = link\n"
+        with shared() as m, patch.object(sync, "RECEIVE", exfat + sync.RECEIVE):
+            put(m.farm / "s/a.wav", b"mine")
+            self.assertEqual(sync.upload("s/a.wav", lambda: False, [])["status"], "done")
+            self.assertEqual(tree(m.pc), {"s/a.wav": b"mine"})
 
     def test_new_file_reaches_the_pc_and_stays_here(self):
         with shared({SHOOT + "/a.MP4": (b"clip", 1)}, [SHOOT]) as m:
@@ -1216,9 +1288,24 @@ class AppTest(unittest.TestCase):
         for value in ("999.1.1.1", "1.2.3", "a..b", "a-.b", ".a"):
             with self.subTest(value), self.assertRaises(ValueError):
                 sync.connection({**good, "address": value})
-        for value in ("D:", "D:/a/..", "D:/a\nb", "D:/a;*", "-D:/a", "//server/x"):
+        for value in ("/Users/editor/My media", "/Volumes/SSD/media"):
+            self.assertEqual(sync.connection({**good, "root": value})["root"], value)
+        for value in ("D:", "D:/a/..", "D:/a\nb", "D:/a;*", "-D:/a", "//server/x", "/", "/x", "/a/..", "/a//b",
+                      "/a/b/", "/a/b*", "a/b"):
             with self.subTest(value), self.assertRaises(ValueError):
                 sync.connection({**good, "root": value})
+
+    def test_the_storage_system_picks_the_python_command(self):
+        script = "print('ran')"
+        encoded = base64.b64encode(script.encode()).decode()
+        tail = f' -I -c "import base64;exec(base64.b64decode(\'{encoded}\'))"'
+        with patch.object(sync, "PC", "editpc:D:/media/"):
+            self.assertEqual(sync.python(script), "python" + tail)
+            self.assertEqual(sync.python(script, "/Users/a/media/"), "/usr/bin/python3" + tail)
+        with patch.object(sync, "PC", "studio:/Users/a/media/"):
+            self.assertEqual(sync.python(script, "D:/media/"), "python" + tail)
+            done = subprocess.run(["/bin/zsh", "-c", sync.python(script)], capture_output=True, text=True, check=True)
+        self.assertEqual(done.stdout, "ran\n")
 
     def test_a_sign_in_name_goes_to_ssh_and_scp_only(self):
         with tempfile.TemporaryDirectory() as root:

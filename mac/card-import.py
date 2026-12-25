@@ -542,7 +542,9 @@ def asked(q):
         raise ValueError("Unknown setting.")
     q = {k: v.strip() if isinstance(v, str) else v for k, v in q.items()}
     if isinstance(q.get("root"), str):
-        q["root"] = q["root"].replace("\\", "/").rstrip("/")
+        root = q["root"]
+        # A backslash in a Mac path is not a separator: leave it for the check to refuse.
+        q["root"] = (root if sync.on_mac(root) else root.replace("\\", "/")).rstrip("/")
     return sync.connection(q)
 
 
@@ -562,7 +564,7 @@ def connect(q):
                                      "and the shared folder cannot be changed. Nothing was saved.")
                 q[key] = old[key]  # the mounted folder's name is matched case and all
         first = not old and not damaged
-        mappings = {"~/ResolveLocal": q["root"].replace("/", "\\"),
+        mappings = {"~/ResolveLocal": q["root"] if sync.on_mac(q["root"]) else q["root"].replace("/", "\\"),
                     "~/ResolveLocal/projects": f"/Volumes/{q['share']}/projects"}
         fresh = {**sync.DEFAULTS, "project_folders": [], "devices": {}, "keep_local": [], "mappings": mappings}
         new = {**fresh, **old, **q}
@@ -666,7 +668,7 @@ if a['folder']:
             a['ages'][n] = time.time() - os.path.getmtime(root + n)
         except OSError:
             pass
-    if '.manifest.tsv' in a['ages'] and min(a['ages'].values()) > 300:  # quiet for a while: ask Windows
+    if '.manifest.tsv' in a['ages'] and min(a['ages'].values()) > 300 and os.name == 'nt':  # quiet: ask Windows
         q = ("$t = Get-ScheduledTask -TaskName ResolveProxyJob -ErrorAction Stop; $i = $t | Get-ScheduledTaskInfo; "
              "'{0} {1}' -f $t.State, [int]((Get-Date) - $i.LastRunTime).TotalSeconds")
         try:
@@ -678,25 +680,29 @@ print(json.dumps(a))
 """
 
 
-def login_problem(target, error):
+def login_problem(target, error, mac=False):
     """(message, command) for an ssh login that failed. Never a command that forgets a host key."""
     if "IDENTIFICATION HAS CHANGED" in error or "POSSIBLE DNS SPOOFING" in error:
         return ("WARNING: the computer answering to this name is not the one this Mac met before. That happens after "
-                "Windows is reinstalled, but it can also be another computer pretending. Do not continue until you "
-                "know why it changed.", None)
+                f"{'that computer' if mac else 'Windows'} is reinstalled, but it can also be another "
+                "computer pretending. Do not continue until you know why it changed.", None)
     if "Host key verification failed" in error or "host key is known" in error:
         return ("This Mac has not met that computer yet. On this Mac, open Terminal and run the command below. "
                 "Check that the fingerprint matches the storage computer, type yes, then test again.",
                 "ssh " + shlex.quote(target))
     if "Permission denied" in error:
         key = Path.home() / ".ssh/id_ed25519.pub"
-        return ("The storage computer did not accept this Mac's key. Add this Mac's public key to the allowed keys on "
-                "the storage computer (OpenSSH Server; for a Windows administrator account that file is C:\\ProgramData\\ssh\\"
-                "administrators_authorized_keys). The command below shows the key, or makes one first.",
+        where = ("On the storage computer, turn on Remote Login (System Settings > General > Sharing) and add this "
+                 "Mac's public key to ~/.ssh/authorized_keys there." if mac else
+                 "Add this Mac's public key to the allowed keys on the storage computer (OpenSSH Server; for a Windows "
+                 "administrator account that file is C:\\ProgramData\\ssh\\administrators_authorized_keys).")
+        return (f"The storage computer did not accept this Mac's key. {where} The command below shows the key, or "
+                "makes one first.",
                 "cat ~/.ssh/id_ed25519.pub" if key.exists() else "ssh-keygen -t ed25519")
     last = (error.strip().splitlines() or ["no answer"])[-1][:200]
     return (f"Signing in to the storage computer did not work ({last}). Check the sign-in name, and that "
-            "OpenSSH Server is running on the storage computer.", None)
+            f"{'Remote Login is on' if mac else 'OpenSSH Server is running'} on the storage "
+            "computer.", None)
 
 
 def test_connection(q):
@@ -710,43 +716,54 @@ def test_connection(q):
     except ValueError as e:
         return step("reach", False, f"Check what you typed on this page: {e}.")
     target = f"{q['login']}@{q['host']}" if q["login"] else q["host"]
+    mac = sync.on_mac(q["root"])
+    server_up = ("Remote Login is on (System Settings > General > Sharing)" if mac else
+                 "OpenSSH Server is running on it")
     # ssh knows what an alias in its own settings stands for.
     found = subprocess.run(["ssh", "-G", target], capture_output=True, text=True, timeout=8).stdout
     ssh_config = dict(line.partition(" ")[::2] for line in found.splitlines())
     jumps = any(ssh_config.get(k, "none") != "none" for k in ("proxyjump", "proxycommand"))
     if not (jumps or sync.answers(ssh_config.get("hostname", q["host"]), ssh_config.get("port", 22))):
         return step("reach", False, f"This Mac cannot find {q['host']}. Check that the storage computer is on and on "
-                    "the same network (or Tailscale), and that OpenSSH Server is running on it.")
+                    f"the same network (or Tailscale), and that {server_up}.")
     step("reach", True, "The storage computer answers.")
     result = remote(target, "exit")
     if result.returncode:
-        return step("login", False, *login_problem(target, result.stderr))
+        return step("login", False, *login_problem(target, result.stderr, mac))
     step("login", True, "This Mac can sign in.")
-    result = remote(target, sync.python(CHECK), json.dumps({"root": q["root"] + "/"}) + "\n", 45)
+    result = remote(target, sync.python(CHECK, q["root"]), json.dumps({"root": q["root"] + "/"}) + "\n", 45)
     try:
         pc = json.loads(result.stdout)
     except ValueError:
         pc = {}
-    if result.returncode or pc.get("version", [0]) < [3, 11]:
+    if result.returncode or pc.get("version", [0]) < ([3, 9] if mac else [3, 11]):
+        if mac:
+            return step("tools", False, "On the storage computer, open Terminal and run the command below to get "
+                        "Python. Then test again.", "xcode-select --install")
         return step("tools", False, "On the storage computer, install Python 3.11 or newer and tick \"Add python.exe "
                     "to PATH\" while installing. Then restart it.")
     step("tools", True, "The storage computer has what it needs.")
+    access = "Read & Write access" if mac else "Modify rights"
+    disk = (" For a folder on an external disk or in Documents, also turn on \"Allow full disk access for remote "
+            "users\" under Remote Login there." if mac else "")
     if not pc.get("folder"):
         return step("folder", False, f"The storage computer has no folder {q['root']}. Check the spelling, or make "
-                    "that folder there.")
+                    f"that folder there.{disk}")
     if not pc.get("writable"):
         return step("folder", False, f"The sign-in this Mac uses cannot write in {q['root']}: making a small test file "
-                    "(.multflow-check-…) failed. On the storage computer, give that account Modify rights to the folder.")
+                    f"(.multflow-check-…) failed. On the storage computer, give that account {access} to the folder."
+                    f"{disk}")
     if pc.get("left"):
         return step("folder", False, f"The sign-in this Mac uses can create files in {q['root']} but not delete them. On "
-                    f"the storage computer, give that account Modify rights, and delete the test file {pc['left']}.")
+                    f"the storage computer, give that account {access}, and delete the test file {pc['left']}.{disk}")
     step("folder", True, "The media folder is there and can be written to.")
 
     mounted = "/Volumes/" + q["share"]
     server = sync.sharing(q["address"]) and sync.server(mounted)
     if not sync.sharing(q["address"]):
-        step("share", False, f"File sharing does not answer at {q['address']}. On the storage computer, share the media "
-             "folder and allow file sharing through its firewall.")
+        how = ("turn on File Sharing (System Settings > General > Sharing) and add the media folder" if mac else
+               "share the media folder and allow file sharing through its firewall")
+        step("share", False, f"File sharing does not answer at {q['address']}. On the storage computer, {how}.")
     elif not server:
         step("share", False, f"The shared folder {q['share']} is not connected yet. Connect it in Finder "
              "(the button below does that) and sign in there.")
@@ -772,14 +789,18 @@ def test_connection(q):
                  "that folder. If files are arriving there right now, test again in a minute.")
 
     ages, task = pc.get("ages", {}), pc.get("task", "").split()
+    log = ("check ~/Library/Logs/multflow-proxyjob.log. Also check that the computer is not asleep and someone is "
+           "logged in.")
     if ".manifest.tsv" not in ages:
-        step("proxies", False, "The proxy job has not run yet. On the storage computer, install it and check the task "
-             "ResolveProxyJob.")
+        step("proxies", False, "The proxy job has not run yet. On the storage computer, " +
+             (f"install it with mac-storage/install.sh, then {log}" if mac else
+              "install it and check the task ResolveProxyJob."))
     elif min(ages.values()) <= 300 or len(task) == 2 and (task[0] == "Running" or int(task[1]) <= 600):
         step("proxies", True, "The proxy job is running.")
     else:
-        step("proxies", False, "The proxy job looks stopped. On the storage computer, open Task Scheduler and run "
-             "ResolveProxyJob. Also check that the computer is not asleep.")
+        step("proxies", False, "The proxy job looks stopped. On the storage computer, " +
+             (log if mac else "open Task Scheduler and run ResolveProxyJob. Also check that the computer is not "
+              "asleep."))
 
 
 # ---- Folders as projects

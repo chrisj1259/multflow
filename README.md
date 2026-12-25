@@ -8,9 +8,9 @@
 
 </div>
 
-Plug a camera card into your Mac laptop. multflow copies the clips, checks them and uploads them to your Windows desktop. Proxies are made there and come back by themselves. Your media stays on your own machines, and it works with the free version of Resolve.
+Plug a camera card into your Mac laptop. multflow copies the clips, checks them and uploads them to your desktop, a Windows PC or another Mac. Proxies are made there and come back by themselves. Your media stays on your own machines, and it works with the free version of Resolve.
 
-> **Status: early.** It runs on one real setup so far (Windows 11 with an NVIDIA card, Apple Silicon Mac, free Resolve 21). Setup is manual and expects you to be comfortable with a terminal.
+> **Status: early.** It runs on one real setup so far (Windows 11 with an NVIDIA card, Apple Silicon Mac, free Resolve 21). A Mac as the desktop is new and experimental. Setup is manual and expects you to be comfortable with a terminal.
 
 ## Features
 
@@ -55,9 +55,9 @@ Your network and footage will change these numbers. Uploading the originals stil
 
 ## Get started
 
-You need a Windows PC with an NVIDIA GPU, and a Mac on macOS 14 or later with the Xcode command line tools.
+You need a Mac laptop on macOS 14 or later with the Xcode command line tools, and a desktop: a Windows PC with an NVIDIA GPU, or another Mac (experimental).
 
-1. [Set it up](docs/setup.md)
+1. [Set it up](docs/setup.md), or [with a Mac as the desktop](docs/setup-mac-storage.md)
 2. [Edit a shoot](docs/workflow.md)
 3. [How it works, and what we learned about Resolve](docs/how-it-works.md)
 
@@ -65,7 +65,7 @@ You need a Windows PC with an NVIDIA GPU, and a Mac on macOS 14 or later with th
 
 - The desktop must be on and reachable to open a project. There is no offline editing.
 - Open a project on one computer at a time.
-- Proxies need an NVIDIA GPU (NVENC) for now.
+- On a Windows PC, proxies need an NVIDIA GPU (NVENC) for now.
 - `.mkv` and `.webm` files import, but get no proxies.
 - Files imported into Resolve from outside the shared folder, such as Downloads, stay on that computer.
 - Don't move a project's folder after importing from it. Resolve will lose the clips.
@@ -74,6 +74,7 @@ You need a Windows PC with an NVIDIA GPU, and a Mac on macOS 14 or later with th
 
 ```bash
 /usr/bin/python3 -m unittest discover -s mac
+/usr/bin/python3 -m unittest discover -s mac-storage
 ```
 
 ```powershell

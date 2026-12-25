@@ -538,6 +538,20 @@ class ConnectionTest(unittest.TestCase):
                     card.connect({**FORM, **bad})
             self.assertEqual(card.config(), saved)
 
+    def test_a_mac_storage_computer_connects(self):
+        with env():
+            sync.CONFIG.unlink()
+            with patch.object(card, "kickstart", lambda: None):
+                card.connect({**FORM, "root": "/Users/editor/My Media/"})
+            saved = card.config()
+            self.assertEqual(saved["root"], "/Users/editor/My Media")
+            self.assertEqual(saved["mappings"], {"~/ResolveLocal": "/Users/editor/My Media",
+                                                 "~/ResolveLocal/projects": "/Volumes/Media/projects"})
+            sync.checked(saved)
+            with self.assertRaises(ValueError):
+                card.connect({**FORM, "root": "/Users/editor/a\\b"})
+            self.assertEqual(card.config(), saved)
+
     def test_a_damaged_file_is_kept_beside_the_new_one(self):
         with env() as m:
             for damaged in ("{", json.dumps({"host": "editpc", "project_levels": {"a": "x"}, "devices": {"d": 1}})):
@@ -637,6 +651,28 @@ class ConnectionTest(unittest.TestCase):
                                    ({"ages": {".manifest.tsv": 9000}, "task": "Ready 30"}, True),
                                    ({"ages": {".manifest.tsv": 9000}, "task": "Running 9000"}, True)):
                 self.assertEqual(go(ok(), ok(json.dumps({**pc, **extra})))["proxies"]["ok"], running, extra)
+            self.assertEqual(go(ok(), ok(json.dumps({**pc, "version": [3, 9]})))["tools"]["ok"], False)
+
+            mac, said = {**FORM, "root": "/Users/editor/Media"}, []
+            def on_mac(*replies, **case):
+                answer = go(*replies, form=mac, **case)
+                said.extend(f"{s['message']} {s['command']}" for s in answer.values())
+                return answer
+            old = {**pc, "version": [3, 9]}
+            self.assertTrue(all(s["ok"] for s in on_mac(ok(), ok(json.dumps(old))).values()))
+            tools = on_mac(ok(), ok(json.dumps({**pc, "version": [3, 8]})))["tools"]
+            self.assertEqual((tools["ok"], tools["command"]), (False, "xcode-select --install"))
+            self.assertIn("Remote Login", on_mac(answers=False)["reach"]["message"])
+            for error in ("IDENTIFICATION HAS CHANGED", "Permission denied (publickey).", "closed"):
+                self.assertFalse(on_mac(no(error))["login"]["ok"])
+            for case in ({"folder": False}, {"writable": False}, {"left": "x.part"}):
+                self.assertIn("full disk access", on_mac(ok(), ok(json.dumps({**old, **case})))["folder"]["message"])
+            self.assertIn("File Sharing", on_mac(ok(), ok(json.dumps(old)), shared=False)["share"]["message"])
+            for ages in ({}, {".manifest.tsv": 9000}):
+                answer = on_mac(ok(), ok(json.dumps({**old, "ages": ages})))["proxies"]
+                self.assertIn("multflow-proxyjob.log", answer["message"])
+            for word in ("Windows", "OpenSSH", "ProgramData", "Modify", "Task", "python.exe", "firewall"):
+                self.assertNotIn(word, " ".join(said))
             self.assertEqual(sync.CONFIG.read_text(), before)
 
     def test_the_check_on_the_pc_leaves_nothing_behind(self):
@@ -650,6 +686,11 @@ class ConnectionTest(unittest.TestCase):
             self.assertEqual((answer["folder"], answer["writable"], answer["list"][0]), (True, True, 0))
             self.assertLess(answer["ages"][".manifest.tsv"], 60)
             self.assertEqual(sorted(m.root.rglob("*")), before)
+            # A quiet Mac is never asked through PowerShell.
+            os.utime(m.root / "pc/media/.manifest.tsv", (WHEN, WHEN))
+            out = subprocess.run(["/usr/bin/python3", "-I", "-c", card.CHECK], capture_output=True, text=True,
+                                 input=json.dumps({"root": f"{m.root}/pc/media/"}) + "\n", check=True).stdout
+            self.assertNotIn("task", json.loads(out))
 
     def test_it_never_weakens_host_key_checking(self):
         with patch.object(card.subprocess, "run") as run:

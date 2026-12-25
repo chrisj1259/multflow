@@ -239,7 +239,7 @@ struct ConnectionView: View {
     private func page(_ state: ConnectionState) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Connection").font(.system(size: 18, weight: .semibold)).accessibilityAddTraits(.isHeader)
-            Text("The computer that keeps your media. For now it must be a Windows PC.")
+            Text("The computer that keeps your media. It can be a Windows PC or a Mac.")
                 .foregroundStyle(Theme.quiet).padding(.top, 4)
             if let stranger = state.stranger {
                 VStack(alignment: .leading, spacing: 10) {
@@ -274,8 +274,8 @@ struct ConnectionView: View {
                 }
                 GridRow {
                     field("Shared folder", \.share, "Media", "The share’s name on that computer", locked: state.locked)
-                    field("Media folder on that computer", \.root, "D:/Media", "Where your projects are kept",
-                          locked: state.locked)
+                    field("Media folder on that computer", \.root, "D:/Media or /Users/you/Media",
+                          "Where your projects are kept", locked: state.locked)
                 }
             }
             .padding(.top, 14)
@@ -295,7 +295,9 @@ struct ConnectionView: View {
             Text(title).fontWeight(.medium).accessibilityHidden(true)
             // Drawn by hand: a plain field's own placeholder ignores the quiet colour.
             ZStack(alignment: .leading) {
-                if text.isEmpty { Text(example).foregroundStyle(Theme.quiet.opacity(0.6)).accessibilityHidden(true) }
+                if text.isEmpty {
+                    Text(example).lineLimit(1).foregroundStyle(Theme.quiet.opacity(0.6)).accessibilityHidden(true)
+                }
                 TextField("", text: Binding(get: { model.draft[keyPath: key] }, set: { model.draft[keyPath: key] = $0 }))
                     .textFieldStyle(.plain).foregroundStyle(locked ? Theme.quiet : Theme.text).disabled(locked)
                     .accessibilityLabel(title).accessibilityHint(help)

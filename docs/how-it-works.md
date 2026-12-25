@@ -10,6 +10,8 @@ A scheduled task starts `proxyjob.ps1` every minute, and each run repeats its sc
 - A broken clip gets three spaced tries, then waits until the file changes.
 - `.manifest.tsv` lists the files in the share, leaving out render cache, timeline backups and unfinished files. `.activity` tells the Mac when a copy is running.
 
+A Mac as the desktop runs `mac-storage/proxyjob.py` instead: one long-lived job with the same rules, encoding with VideoToolbox. macOS doesn't show who else is writing a file, so it also waits until the file hasn't changed for 30 seconds.
+
 ## On the Mac
 
 The multflow menu bar app, written in Swift, shows cards, transfers and projects. Importing a card copies the clips into `~/ResolveLocal` and checks them. The sync then uploads them to the PC. Other large uploads wait while the PC is busy; card imports don't.
