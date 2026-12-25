@@ -96,12 +96,15 @@ def host_name(value):
     return all(re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?", part) for part in labels)
 
 
+PART = r"/[^/\\:*?\"<>|\x00-\x1f]+"  # one folder of the media folder's path
+
+
 def connection(c):
     """The connection keys, checked: they reach ssh, scp, mount and Python on the PC."""
     q = {k: c.get(k, "") if k == "login" else c.get(k) for k in FIELDS}
     good = {"host": lambda v: re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", v),
             "login": lambda v: not v or re.fullmatch(NAME, v), "address": host_name,
-            "root": lambda v: re.fullmatch(r"[A-Za-z]:(/[^/\\:*?\"<>|\x00-\x1f]+)+", v) and "/.." not in v,
+            "root": lambda v: re.fullmatch(rf"[A-Za-z]:({PART})+|({PART}){{2,}}", v) and "/.." not in v,
             "share": lambda v: re.fullmatch(NAME, v) and "/.." not in v,
             "user": lambda v: re.fullmatch(NAME, v) and "/.." not in v}
     for field, value in q.items():
@@ -176,13 +179,21 @@ def peer_address(address):
 
 # What the computer calls itself. Also part of the Connection test.
 WHO = r"""
-import socket
+import socket, subprocess, sys
 def names():
     name = socket.gethostname()
     try:
-        return [name, *socket.gethostbyname_ex(name)[2]]
+        found = [name, *socket.gethostbyname_ex(name)[2]]
     except OSError:
-        return [name]
+        found = [name]
+    if sys.platform == 'darwin':  # a share mounted through the Finder shows this name
+        try:
+            run = subprocess.run(['/usr/sbin/scutil', '--get', 'ComputerName'], capture_output=True,
+                                 encoding='utf-8', timeout=10)
+            found += run.stdout.splitlines()[:1]
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            pass
+    return found
 """
 
 
@@ -350,10 +361,16 @@ def fetch(rel, dest):
     os.chmod(dest, 0o644)
 
 
-def python(script):
+def on_mac(root):
+    """The storage computer's system, from its media folder: a Mac path or a drive letter."""
+    return root.startswith("/")
+
+
+def python(script, root=None):
     # Only constant scripts are executable. Paths travel as JSON over stdin.
     encoded = base64.b64encode(script.encode()).decode()
-    return 'python -I -c "import base64;exec(base64.b64decode(\'' + encoded + '\'))"'
+    program = "/usr/bin/python3" if on_mac(PC.partition(":")[2] if root is None else root) else "python"
+    return program + ' -I -c "import base64;exec(base64.b64decode(\'' + encoded + '\'))"'
 
 
 def ask(proc, **data):
@@ -420,7 +437,7 @@ def stream(rel, part, stop, opts):
 
 
 RECEIVE = r"""
-import hashlib, json, os, re, shutil, sys, unicodedata
+import errno, hashlib, json, os, re, shutil, sys, unicodedata
 q = json.loads(sys.stdin.buffer.readline())
 long = (lambda p: '\\\\?\\' + p) if os.name == 'nt' else (lambda p: p)
 nfc = lambda n: unicodedata.normalize('NFC', n)
@@ -448,7 +465,7 @@ parts = q['rel'].split('/')
 for n in parts:
     if (n in ('', '.', '..') or re.search(r'[<>:"|?*\\\x00-\x1f]', n) or n[-1] in '. '
             or re.match(r'(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])\s*(\.|$)', n, re.I)):
-        say(status='refused', why='Windows cannot store the name "' + n + '"')
+        say(status='refused', why='The storage computer cannot store the name "' + n + '"')
 root = here = os.path.realpath(q['root'])
 names = []
 for i, n in enumerate(parts):
@@ -490,10 +507,19 @@ if sha(part) != q['sha']:
     os.remove(long(part))
     sys.exit('the copy did not match, starting again')
 os.utime(long(part), ns=(q['mtime'], q['mtime']))
-if os.name != 'nt' and os.path.lexists(target):
-    compare()
 try:
-    os.rename(long(part), long(target))  # on Windows this never replaces a file
+    if os.name == 'nt':
+        os.rename(long(part), long(target))  # on Windows this never replaces a file
+    else:  # elsewhere a rename would, so publish with a link
+        try:
+            os.link(part, target)
+            os.remove(part)
+        except OSError as e:
+            if e.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+            if os.path.lexists(target):  # exFAT has no links: look, then rename
+                compare()
+            os.rename(part, target)
 except FileExistsError:
     os.remove(long(part))
 compare()
@@ -549,13 +575,26 @@ def upload(rel, stop, opts):
 # .activity: "copying" or "idle", then the number of proxies still to make.
 # Which media folder this is: its disk and folder number. A new disk, folder or computer changes it.
 LIBRARY = r"""
-import os
+import os, sys
+volumes = {}
 def library(root):
     try:
         r = os.stat(root)
     except OSError:
         return None
-    return f'{r.st_dev & 0xffffffff}:{r.st_ino & 0xffffffffffffffff}'  # as before Python 3.12
+    if sys.platform != 'darwin':
+        return f'{r.st_dev & 0xffffffff}:{r.st_ino & 0xffffffffffffffff}'  # as before Python 3.12
+    # A Mac renumbers disks at restart, so name the volume. Asked once: WATCH comes here every second.
+    if r.st_dev not in volumes:
+        import plistlib, subprocess
+        def out(*command):
+            return subprocess.run(command, capture_output=True, check=True, timeout=30).stdout
+        try:
+            disk = out('/usr/bin/stat', '-f', '%Sd', root).decode().strip()
+            volumes[r.st_dev] = plistlib.loads(out('/usr/sbin/diskutil', 'info', '-plist', disk))['VolumeUUID']
+        except Exception:  # no name for the volume: no answer, never a guess
+            return None
+    return f'{volumes[r.st_dev]}:{r.st_ino}'
 """
 
 
@@ -854,7 +893,10 @@ for rel in q['paths']:
     if not p.is_relative_to(root):
         raise ValueError(rel)
     with p.open('rb') as f:
-        result[rel] = hashlib.file_digest(f, 'sha256').hexdigest()
+        h = hashlib.sha256()  # file_digest needs Python 3.11; a Mac has 3.9
+        while block := f.read(1048576):
+            h.update(block)
+        result[rel] = h.hexdigest()
 print(json.dumps(result))
 """, paths)
 
@@ -862,19 +904,45 @@ print(json.dumps(result))
 def windows_stable(paths):
     """{rel: "size<tab>ticks"} read from the files themselves. Leaves out files still open for writing."""
     return windows(r"""
-import ctypes, json, os, sys
+import json, os, re, subprocess, sys, time
 q = json.load(sys.stdin)
-k = ctypes.WinDLL('kernel32')
-k.CreateFileW.restype = ctypes.c_void_p
 result = {}
-for rel in q['paths']:
-    p = '\\\\?\\' + os.path.abspath(q['root'] + rel)
-    h = k.CreateFileW(ctypes.c_wchar_p(p), 0x80000000, 1, None, 3, 0, None)  # read, share read only
-    if h in (None, ctypes.c_void_p(-1).value):
-        continue
-    k.CloseHandle(ctypes.c_void_p(h))
-    s = os.stat(p)
+def add(rel, s):
     result[rel] = f'{s.st_size}\t{s.st_mtime_ns // 100 + 621355968000000000}'
+if os.name == 'nt':
+    import ctypes
+    k = ctypes.WinDLL('kernel32')
+    k.CreateFileW.restype = ctypes.c_void_p
+    for rel in q['paths']:
+        p = '\\\\?\\' + os.path.abspath(q['root'] + rel)
+        h = k.CreateFileW(ctypes.c_wchar_p(p), 0x80000000, 1, None, 3, 0, None)  # read, share read only
+        if h in (None, ctypes.c_void_p(-1).value):
+            continue
+        k.CloseHandle(ctypes.c_void_p(h))
+        add(rel, os.stat(p))
+else:
+    # One lsof per file takes too long for a whole shoot, so ask about many and halve on a hit.
+    def look(rels):
+        command = ['/usr/sbin/lsof', '-w', '-F', 'a', '--', *(q['root'] + rel for rel in rels)]
+        if not re.search('^a[wu]$', subprocess.run(command, capture_output=True, text=True).stdout, re.M):
+            for rel in rels:
+                try:
+                    add(rel, os.stat(q['root'] + rel))
+                except OSError:
+                    pass
+        elif len(rels) > 1:
+            look(rels[:len(rels) // 2])
+            look(rels[len(rels) // 2:])
+    quiet = []
+    for rel in q['paths']:
+        try:
+            # lsof does not see files arriving over SMB, but those were changed just now.
+            if not 0 <= time.time() - os.stat(q['root'] + rel).st_mtime < 30:
+                quiet.append(rel)
+        except OSError:
+            pass
+    for i in range(0, len(quiet), 200):
+        look(quiet[i:i + 200])
 print(json.dumps(result))
 """, paths, timeout=120)
 
@@ -962,7 +1030,7 @@ def change(action, folder, *confirmed):
     hashes = windows_hashes([rel for _, rel in files])
     for path, rel in files:
         if local[path] != hashes.get(rel):
-            raise ValueError(f"Windows copy differs for {rel}. Cleanup stopped.")
+            raise ValueError(f"The copy on the storage computer differs for {rel}. Cleanup stopped.")
         if (Path(FARM) / rel).parent.resolve() != (Path(FARM) / rel).parent:
             raise ValueError("Unexpected link in the local folder. Cleanup stopped.")
     require_closed()
@@ -989,7 +1057,7 @@ def change(action, folder, *confirmed):
                          "Nothing on the PC changed.")
     save_set(PINS, pins - {folder})
     log(f"finished {folder}, cleared {size} bytes of local originals")
-    print(f"Finished. Cleared {size / 1e9:.2f} GB of local copies. Windows files and proxies are unchanged.")
+    print(f"Finished. Cleared {size / 1e9:.2f} GB of local copies. Files and proxies on the storage computer are unchanged.")
 
 
 def local_files():
@@ -1414,7 +1482,7 @@ def sync(feed):
             raise OSError("size differs from manifest")
         if resumed and windows_hashes([rel])[rel] != digest(part):
             part.unlink()
-            raise OSError("resumed copy differs from Windows, starting again")
+            raise OSError("resumed copy differs from the storage computer, starting again")
         os.chmod(part, 0o444)
         os.replace(part, p)
         return True

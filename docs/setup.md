@@ -1,5 +1,7 @@
 # Setup
 
+Is your desktop a Mac too? Start with [Setup with a Mac as the storage computer](setup-mac-storage.md).
+
 You need a Windows PC with an NVIDIA GPU and a Mac on macOS 14 or later. The examples use `D:\Media` on the PC and `~/ResolveLocal` on the Mac. **Back up your Resolve preferences and project library first.**
 
 ## 1. Connect the two computers

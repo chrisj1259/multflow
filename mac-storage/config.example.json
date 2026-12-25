@@ -1,0 +1,9 @@
+{
+  "mediaRoot": "/Users/you/ResolveMedia",
+  "share": "ResolveMedia",
+  "backupFolders": [
+    "/Users/you/ResolveBackups",
+    "/Users/you/ResolveMedia/.resolve-backups/mac"
+  ],
+  "toolsFolder": ""
+}
