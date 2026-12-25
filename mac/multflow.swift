@@ -28,6 +28,12 @@ struct ProjectFlow {
     var note: String?
     private let snapshotDirectory = ProcessInfo.processInfo.environment["MULTFLOW_SNAPSHOT"]
     private var statusItem: NSStatusItem?
+    private var updateTimer: Timer?
+    private var availableUpdate: MacUpdate?
+    private var checkingUpdates = false
+    private var installingUpdate = false
+    private let updateKey = Bundle.main.object(forInfoDictionaryKey: "MultflowUpdatePublicKey") as? String
+    private let automaticUpdatePreference = "InstallUpdatesAutomatically"
 
     @Published var data: Snapshot?
     @Published var upload = Upload(files: 0, bytes: 0)
@@ -83,6 +89,10 @@ struct ProjectFlow {
         item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
         statusItem = item
         refresh()
+        if updateKey != nil {
+            after(60) { self.checkForUpdate(interactive: false) }
+            updateTimer = after(15 * 60, repeats: true) { self.pollForUpdates() }
+        }
 
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification,
@@ -260,7 +270,144 @@ struct ProjectFlow {
     }
 
     @objc private func togglePanel() {
+        if updateKey != nil, let event = NSApp.currentEvent, event.type == .rightMouseDown,
+           let button = statusItem?.button {
+            closePanel()
+            let menu = NSMenu()
+            let check = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+            check.target = self
+            let automatic = menu.addItem(withTitle: "Install Updates Automatically",
+                                         action: #selector(toggleAutomaticUpdates), keyEquivalent: "")
+            automatic.target = self
+            automatic.state = UserDefaults.standard.bool(forKey: automaticUpdatePreference) ? .on : .off
+            NSMenu.popUpContextMenu(menu, with: event, for: button)
+            return
+        }
         if panel?.isVisible == true { closePanel() } else { openPanel() }
+    }
+
+    // MARK: Release updates
+    private var lastUpdateCheck = Date.distantPast
+
+    private func pollForUpdates() {
+        if Date().timeIntervalSince(lastUpdateCheck) >= 24 * 60 * 60 {
+            checkForUpdate(interactive: false)
+        } else if let update = availableUpdate,
+                  UserDefaults.standard.bool(forKey: automaticUpdatePreference), canInstallUpdate(automatic: true) {
+            installUpdate(update, automatic: true)
+        }
+    }
+
+    @objc private func toggleAutomaticUpdates() {
+        let defaults = UserDefaults.standard
+        defaults.set(!defaults.bool(forKey: automaticUpdatePreference), forKey: automaticUpdatePreference)
+        pollForUpdates()
+    }
+
+    @objc private func checkForUpdates() { checkForUpdate(interactive: true) }
+
+    private func checkForUpdate(interactive: Bool) {
+        guard let updateKey, !checkingUpdates, !installingUpdate,
+              let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return }
+        checkingUpdates = true
+        lastUpdateCheck = Date()
+        Task {
+            defer { checkingUpdates = false }
+            do {
+                let update = try await UpdateFeed.latest(publicKey: updateKey)
+                availableUpdate = update.isNewer(than: version) ? update : nil
+                guard let update = availableUpdate else {
+                    if interactive { updateAlert("multflow is up to date", "Installed version: \(version)") }
+                    return
+                }
+                if interactive {
+                    let alert = NSAlert()
+                    alert.messageText = "multflow \(update.version) is available"
+                    alert.informativeText = "multflow will restart to finish the update."
+                    alert.addButton(withTitle: "Install and Restart")
+                    alert.addButton(withTitle: "Later")
+                    NSApp.activate()
+                    if alert.runModal() == .alertFirstButtonReturn { installUpdate(update, automatic: false) }
+                } else if UserDefaults.standard.bool(forKey: automaticUpdatePreference) {
+                    if canInstallUpdate(automatic: true) { installUpdate(update, automatic: true) }
+                } else {
+                    let defaults = UserDefaults.standard
+                    if defaults.string(forKey: "LastUpdateNotice") != update.version {
+                        defaults.set(update.version, forKey: "LastUpdateNotice")
+                        post("multflow \(update.version) is available. Right-click the menu bar icon to update.")
+                    }
+                }
+            } catch {
+                if interactive { updateAlert("Could not check for updates", error.localizedDescription) }
+            }
+        }
+    }
+
+    private func canInstallUpdate(automatic: Bool) -> Bool {
+        guard importer == nil, flow == nil, SettingsModel.pending == 0,
+              settingsModel?.connection.changed != true, settingsModel?.connection.saving != true,
+              importWindow?.isVisible != true, NSApp.modalWindow == nil else { return false }
+        return !automatic || (upload.files == 0 && panel?.isVisible != true &&
+            settingsWindow?.isVisible != true && projectsWindow?.isVisible != true)
+    }
+
+    private func installUpdate(_ update: MacUpdate, automatic: Bool) {
+        guard !installingUpdate else { return }
+        guard canInstallUpdate(automatic: automatic) else {
+            if !automatic { updateAlert("multflow is busy", "Finish your changes or wait for the current operation, then try again.") }
+            return
+        }
+        installingUpdate = true
+        Task {
+            defer { installingUpdate = false }
+            do {
+                let folder = try await UpdateFeed.stage(update)
+                guard canInstallUpdate(automatic: automatic),
+                      !automatic || UserDefaults.standard.bool(forKey: automaticUpdatePreference) else {
+                    try? FileManager.default.removeItem(at: folder)
+                    return
+                }
+                do {
+                    try startUpdateInstaller(in: folder)
+                } catch {
+                    try? FileManager.default.removeItem(at: folder)
+                    throw error
+                }
+                NSApp.terminate(nil)
+            } catch {
+                if automatic { post("multflow could not install the update. Check for updates to try again.") }
+                else { updateAlert("Could not install the update", error.localizedDescription) }
+            }
+        }
+    }
+
+    private func startUpdateInstaller(in folder: URL) throws {
+        let process = Process()
+        let label = "local.multflow.update." + UUID().uuidString
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        // A separate service survives the menu bar app exiting or being booted out.
+        process.arguments = ["submit", "-l", label, "--", "/bin/zsh", "-c", """
+            export HOME="$4"
+            mkdir -p "$HOME/Library/Logs"
+            "$1/Install multflow/install-app.sh" --after-exit "$2" > "$HOME/Library/Logs/multflow-update.log" 2>&1
+            result=$?
+            /bin/rm -r -- "$1"
+            if (( result != 0 )); then
+                /usr/bin/open "$HOME/Applications/multflow.app"
+            fi
+            /bin/launchctl remove "$3"
+            """, "multflow-update", folder.path, String(ProcessInfo.processInfo.processIdentifier), label, NSHomeDirectory()]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw UpdateError.unpack }
+    }
+
+    private func updateAlert(_ title: String, _ message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        NSApp.activate()
+        alert.runModal()
     }
 
     private func openPanel() {

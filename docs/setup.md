@@ -90,8 +90,12 @@ You need a Windows PC with an NVIDIA GPU and a Mac on macOS 14 or later. The exa
 ## 3. Set up the Mac
 
 1. In Finder press ⌘K, open `smb://resolvemedia@<PC address>/ResolveMedia`, and save the password in the Keychain.
-2. Install the Xcode command line tools: `xcode-select --install`. The installer compiles the app with `swiftc`.
-3. From the multflow folder, run `zsh mac/install-app.sh`. It installs the sync and the multflow menu bar app. Run it again to update.
+2. Install the Xcode command line tools with `xcode-select --install` so the sync can use Apple's Python.
+3. Download `multflow-macos.zip` from the [latest GitHub release](https://github.com/chrisj1259/multflow/releases/latest). Unzip it and run **Install-multflow.command**. The installer adds the app to `~/Applications` and starts the sync. This distribution is ad hoc signed and has no Apple notarization. If macOS blocks the download, see [Apple’s instructions for apps from unidentified developers](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unidentified-developer-mh40616/mac).
+
+   Release installs check for signed updates. Right-click the multflow menu bar icon and choose **Check for Updates** or turn on **Install Updates Automatically**. Automatic installation waits until multflow is idle. While the GitHub repository is private, install GitHub CLI with Homebrew and run `gh auth login` on the Mac to let the updater read releases your account can access.
+
+   To build from a checkout, run `zsh mac/install-app.sh`. Run the same command again to update a source install.
 4. **Settings → Connection** opens by itself the first time. Fill it in:
 
    | Field | Meaning |
