@@ -5,8 +5,8 @@
 --connection | --test-connection (JSON) | --connect (JSON) | --folders | --mark-projects (JSON) | --accept-library (JSON)
 """
 from pathlib import Path
-import contextlib, errno, fcntl, hashlib, importlib.util, json, os, plistlib, re, shlex, shutil, signal, stat
-import subprocess, sys, time
+import contextlib, errno, hashlib, importlib.util, io, json, os, plistlib, re, shlex, shutil, signal, stat
+import subprocess, sys, tempfile, threading, time
 
 spec = importlib.util.spec_from_file_location("sync", Path(__file__).with_name("resolve-proxy-sync.py"))
 sync = importlib.util.module_from_spec(spec)
@@ -16,7 +16,22 @@ MODELS = {"ILCE-6400": "a6400", "ILME-FX3": "fx3"}
 CAMERA = ("DCIM", "PRIVATE/M4ROOT", "PRIVATE/AVCHD")
 ICONS = ("mirrorless", "action", "cinema", "drone", "card", "drive")
 EPOCH = 621355968000000000  # Windows ticks at 1970, as in the manifest stamps
-NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
+HERE, Here = sync.HERE, sync.HERE[0].upper() + sync.HERE[1:]  # in messages
+SHELL = "PowerShell" if sync.WINDOWS else "Terminal"
+if sync.WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    KERNEL = ctypes.WinDLL("kernel32", use_last_error=True)
+    KERNEL.CreateFileW.restype = wintypes.HANDLE  # without the types a 64-bit handle is cut short
+    KERNEL.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    KERNEL.CloseHandle.argtypes = [wintypes.HANDLE]
+    KERNEL.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                       ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+else:
+    import fcntl
+    NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 
 
 class Cancelled(BaseException):
@@ -28,7 +43,7 @@ def emit(answer):
 
 
 def config():
-    return json.loads(sync.CONFIG.read_text())
+    return json.loads(sync.CONFIG.read_text(encoding=sync.CONFIG_CODING))
 
 
 def save_config(changes):
@@ -42,7 +57,7 @@ def save_config(changes):
         current.update(changes(current))
         tmp = sync.CONFIG.with_name(sync.CONFIG.name + ".new")
         tmp.write_text(json.dumps(current, indent=2) + "\n")
-        tmp.replace(sync.CONFIG)
+        sync.replace(tmp, sync.CONFIG)
 
 
 def legal(name):
@@ -53,8 +68,61 @@ def legal(name):
                 and name.lower() not in ("proxy", "proxymedia", "cacheclip"))
 
 
+@contextlib.contextmanager
+def open_volume(letter, access=0):
+    """A handle on \\\\.\\X:. With access 0 it only answers questions about the device."""
+    handle = KERNEL.CreateFileW("\\\\.\\" + letter + ":", access, 3, None, 3, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield handle
+    finally:
+        KERNEL.CloseHandle(handle)
+
+
+def ioctl(handle, code, data=b"", size=0):
+    out, got = ctypes.create_string_buffer(size or 1), wintypes.DWORD()
+    if not KERNEL.DeviceIoControl(handle, code, data or None, len(data), out, size, ctypes.byref(got), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return out.raw[:got.value]
+
+
+def on_usb(letter):
+    try:
+        with open_volume(letter) as handle:  # IOCTL_STORAGE_QUERY_PROPERTY; bus type 7 is USB
+            found = ioctl(handle, 0x2D1400, bytes(12), 1024)
+    except OSError:
+        return False
+    return len(found) >= 32 and int.from_bytes(found[28:32], "little") == 7
+
+
+def volume_info(root):
+    """(label, serial) of the volume at root, or None when there is none, as in an empty card reader."""
+    name, serial = ctypes.create_unicode_buffer(261), wintypes.DWORD()
+    if not KERNEL.GetVolumeInformationW(root, name, 261, ctypes.byref(serial), None, None, None, 0):
+        return None
+    return name.value, f"{serial.value >> 16:04X}-{serial.value & 0xFFFF:04X}"
+
+
+def windows_volumes():
+    """Removable drives and USB disks. Never a network drive, C:, or the disk holding ResolveLocal."""
+    KERNEL.SetErrorMode(1)  # an empty card reader must not put up a dialog
+    taken = {"C:", os.environ.get("SystemDrive", "C:").upper(), os.path.splitdrive(os.path.realpath(sync.FARM))[0].upper()}
+    mask, found = KERNEL.GetLogicalDrives(), []
+    for i, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+        if not mask >> i & 1 or letter + ":" in taken:
+            continue
+        root = letter + ":\\"
+        kind = KERNEL.GetDriveTypeW(root)  # 2 removable, 3 fixed: internal disks too, so ask for the bus
+        if (kind == 2 or kind == 3 and on_usb(letter)) and volume_info(root):
+            found.append(root)
+    return found
+
+
 def volumes():
     """Mounted external or removable drives and disk images."""
+    if sync.WINDOWS:
+        return windows_volumes()
     # The mount table first: touching a dead network share can hang.
     table = subprocess.run(["/sbin/mount"], capture_output=True, text=True, errors="replace").stdout
     found = []
@@ -72,6 +140,15 @@ def volumes():
     return found
 
 
+def label(volume):
+    """What a card is called: its folder's name. A Windows drive has none, so its label, else its serial."""
+    name = Path(volume).name
+    if name or not sync.WINDOWS:
+        return name
+    found = volume_info(str(Path(volume)))
+    return (found[0] or found[1]) if found else ""
+
+
 def identify(volume):
     """An id that survives reformatting the card."""
     volume = Path(volume)
@@ -82,13 +159,13 @@ def identify(volume):
         if model:
             return "sony:" + model.group(1).decode(errors="replace")
     if any(any(volume.glob(p)) for p in ("DJI_*", "DCIM/DJI*", "DCIM/*/DJI_*")):
-        return "dji:" + volume.name
-    return "volume:" + volume.name
+        return "dji:" + label(volume)
+    return "volume:" + label(volume)
 
 
 def device(ident, volume, devices):
     kind, _, value = ident.partition(":")
-    slug = re.sub(r"[^a-z0-9]", "", Path(volume).name.lower())
+    slug = re.sub(r"[^a-z0-9]", "", label(volume).lower())
     if kind == "sony" and value in MODELS:
         name, folder = MODELS[value], MODELS[value] + "footage"
     elif kind == "dji":
@@ -145,7 +222,8 @@ def scan(volume):
         raise error  # a card pulled halfway must not look like a smaller card
 
     for base, dirs, names in os.walk(volume, onerror=fail):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".")
+                         and not (sync.WINDOWS and d.lower() in ("$recycle.bin", "system volume information")))
         parts = os.path.relpath(base, volume).upper().split(os.sep)
         extra = "M4ROOT" in parts and {"THMBNL", "SUB"} & set(parts[parts.index("M4ROOT") + 1:])
         for name in sorted(names):
@@ -279,7 +357,7 @@ def cards():
             name, folder = device(ident, path, devices)
             camera = any((volume / d).is_dir() for d in CAMERA)
             if not (camera or ident in devices):
-                others.append({"path": path, "name": volume.name, "id": ident, "icon": icon(ident, devices, "drive")})
+                others.append({"path": path, "name": label(volume), "id": ident, "icon": icon(ident, devices, "drive")})
                 continue
             files, other = scan(path)
         except OSError:  # one unreadable drive must not hide the rest
@@ -288,8 +366,8 @@ def cards():
                     camera = any((volume / d).is_dir() for d in CAMERA)
                 except OSError:
                     camera = False
-                if camera or {ident, "volume:" + volume.name, "dji:" + volume.name} & set(devices):
-                    unreadable.append(volume.name)
+                if camera or {ident, "volume:" + label(volume), "dji:" + label(volume)} & set(devices):
+                    unreadable.append(label(volume))
             continue
         new = fresh(files, have)
         paths = {p for p, _, _ in new}
@@ -305,7 +383,7 @@ def cards():
     return {"cards": found, "others": others, "categories": sync.LEVELS, "folders": c.get("project_folders", []),
             "devices": devices, "settings": sync.preferences(c), "projects": active, "finished": finished, "upload": upload_total(),
             "filled": sorted({p for p in map(sync.project, manifest()[0]) if p}),
-            "share": os.path.basename(sync.REMOTE), "unreadable": unreadable}
+            "share": re.split(r"[/\\]", sync.REMOTE)[-1], "unreadable": unreadable}
 
 
 def manifest():
@@ -365,7 +443,8 @@ def existing(folder, pc):
     here = os.path.join(sync.FARM, folder)
     if not linked(folder) and os.path.isdir(here):
         for item in os.scandir(here):
-            info = item.stat(follow_symlinks=False)
+            # Windows lists sizes and times that can be old, so ask the file itself.
+            info = os.lstat(item.path) if sync.WINDOWS else item.stat(follow_symlinks=False)
             # A link or folder holds its name; a link's size and time come from the PC's list.
             found.setdefault(sync.fold(item.name), []).append(
                 (info.st_size, info.st_mtime) if stat.S_ISREG(info.st_mode) else (None, None))
@@ -386,6 +465,26 @@ def choose(name, info, there, claimed):
                 return candidate, True
         n += 1
         candidate = f"{stem} ({n}){ext}"
+
+
+@contextlib.contextmanager
+def uncancelled():
+    """Holds a cancel back until the block is done."""
+    if sync.WINDOWS:  # no signal masks there
+        caught = []
+        before = signal.signal(signal.SIGTERM, lambda *a: caught.append(a))
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, before)
+            if caught and callable(before):
+                before(*caught[0])
+    else:
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            yield
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def expand(dest, project, pin=False):
@@ -418,8 +517,7 @@ def expand(dest, project, pin=False):
 
             save_config(register)
             sync.PROJECTS = sync.PROJECTS | {sync.fold(project)}
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-        try:
+        with uncancelled():
             if top:
                 os.unlink(os.path.join(sync.FARM, top))
             for prefix in prefixes:
@@ -430,10 +528,10 @@ def expand(dest, project, pin=False):
                 nodes = sync.plan({r: n for r, n in entries.items() if not sync.is_proxy(r)}, existing=prefixes)[1]
                 for node in nodes:
                     if node.startswith(top + "/"):
-                        sync.set_link(node, os.path.join(sync.REMOTE, node))
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        if os.path.realpath(os.path.join(sync.FARM, dest)) != os.path.join(os.path.realpath(sync.FARM), dest):
+                        # Windows must be told a link leads to a folder: one that is not in the file list.
+                        sync.set_link(node, os.path.join(sync.REMOTE, node), node not in entries)
+        real, inside = os.path.realpath(os.path.join(sync.FARM, dest)), os.path.join(os.path.realpath(sync.FARM), dest)
+        if os.path.normcase(os.path.normpath(real)) != os.path.normcase(os.path.normpath(inside)):
             raise ValueError("The destination folder is not inside ResolveLocal. Nothing was imported.")
 
 
@@ -441,7 +539,10 @@ def digest(path):
     """SHA-256 of what is on the disk, not of what is still in memory."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        fcntl.fcntl(f, NOCACHE, 1)
+        # shortcut: Windows may answer from its cache, so this check read can miss a bad write; open unbuffered
+        # (FILE_FLAG_NO_BUFFERING) if that ever matters.
+        if not sync.WINDOWS:
+            fcntl.fcntl(f, NOCACHE, 1)
         while block := f.read(4 << 20):
             h.update(block)
     return h.hexdigest()
@@ -453,9 +554,11 @@ def copy(source, part, info, tick):
     # A leftover partial may be the same file as a published clip (killed between link and unlink): never rewrite it.
     if os.path.lexists(part):
         os.unlink(part)
-    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o644)
     with open(fd, "wb") as out, open(source, "rb") as f:
-        fcntl.fcntl(out, NOCACHE, 1)
+        if not sync.WINDOWS:
+            fcntl.fcntl(out, NOCACHE, 1)
         while block := f.read(4 << 20):
             h.update(block)
             out.write(block)
@@ -502,7 +605,7 @@ def holds_data():
 def stored_config():
     """(config.json as a dict, whether it is there but damaged)."""
     try:
-        c = json.loads(sync.CONFIG.read_text())
+        c = json.loads(sync.CONFIG.read_text(encoding=sync.CONFIG_CODING))
     except FileNotFoundError:
         return {}, False
     except ValueError:
@@ -560,12 +663,14 @@ def connect(q):
         if locks(old):
             for key in ("host", "root", "share"):
                 if old[key].casefold() != q[key].casefold():
-                    raise ValueError("This Mac already holds projects from that computer, so the computer, its folder "
+                    raise ValueError(f"{Here} already holds projects from that computer, so the computer, its folder "
                                      "and the shared folder cannot be changed. Nothing was saved.")
                 q[key] = old[key]  # the mounted folder's name is matched case and all
         first = not old and not damaged
         mappings = {"~/ResolveLocal": q["root"] if sync.on_mac(q["root"]) else q["root"].replace("/", "\\"),
                     "~/ResolveLocal/projects": f"/Volumes/{q['share']}/projects"}
+        if sync.WINDOWS:  # nothing is mounted there, so there is no second row
+            del mappings["~/ResolveLocal/projects"]
         fresh = {**sync.DEFAULTS, "project_folders": [], "devices": {}, "keep_local": [], "mappings": mappings}
         new = {**fresh, **old, **q}
         moved = (old.get("root"), old.get("share")) != (q["root"], q["share"])
@@ -591,7 +696,7 @@ def connect(q):
             sync.write(sync.PINS.with_name("fresh.txt"), "")
         tmp = sync.CONFIG.with_name(sync.CONFIG.name + ".new")
         tmp.write_text(json.dumps(new, indent=2) + "\n")
-        tmp.replace(sync.CONFIG)
+        sync.replace(tmp, sync.CONFIG)
     if first:
         kickstart()
 
@@ -599,8 +704,9 @@ def connect(q):
 def kickstart():
     """Fetch the first file list now instead of at the agent's next turn."""
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run(["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/local.multflow.sync"],
-                       capture_output=True, timeout=10)
+        command = (["schtasks", "/Run", "/TN", "multflow sync"] if sync.WINDOWS else
+                   ["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/local.multflow.sync"])
+        subprocess.run(command, capture_output=True, timeout=10)
 
 
 def accept_library(q):
@@ -625,10 +731,52 @@ def remote(target, command, data="", timeout=15):
     """One question to the PC on a connection of its own, with the sync's host key rules."""
     opts = ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ConnectTimeout=8", *sync.options()]
     try:
-        return subprocess.run(["ssh", *opts, target, command], input=data, capture_output=True, text=True,
+        # Windows ssh can hang on an input pipe that is already at its end.
+        feed = {"input": data} if data else {"stdin": subprocess.DEVNULL}
+        return subprocess.run(["ssh", *opts, target, command], **feed, capture_output=True, text=True,
                               errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess([], 255, "", "timed out")
+
+
+def unc(q):
+    return "\\\\" + q["address"] + "\\" + q["share"]
+
+
+def quoted(word):
+    """word as one PowerShell or Terminal argument."""
+    if not sync.WINDOWS:
+        return shlex.quote(word)
+    return word if re.fullmatch(r"[\w.@-]+", word) else "'" + word.replace("'", "''") + "'"
+
+
+def windows_share(q, listed, step):
+    """The share step on Windows: the share shows the media folder, and a link to a file there works."""
+    share, signin = unc(q), f"cmdkey /add:{quoted(q['address'])} /user:{quoted(q['user'])} /pass"
+    try:
+        info = os.stat(os.path.join(share, ".manifest.tsv"))
+        same = info.st_size == listed[0] and abs(info.st_mtime - listed[1]) <= 2
+    except FileNotFoundError:
+        same = False
+    except OSError:
+        return step("share", False, f"Windows could not open {share}. Run the command below in PowerShell to save the "
+                    "password for the shared folder, then test again.", signin)
+    if not same:
+        return step("share", False, f"The shared folder {q['share']} does not match {q['root']}. On the storage "
+                    "computer, share exactly that folder. If files are arriving there right now, test again in a minute.")
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            link = os.path.join(folder, "link")
+            os.symlink(os.path.join(share, ".manifest.tsv"), link)
+            with open(link, "rb") as f:
+                f.read(1)
+    except OSError as e:
+        if getattr(e, "winerror", None) == 1314:
+            return step("share", False, "Windows did not allow a link to the shared folder. Turn on Developer Mode "
+                        "(the command below opens that page), then test again.", "start ms-settings:developers")
+        return step("share", False, f"A link to a file in {share} could not be read ({e.strerror or e}).",
+                    "fsutil behavior query SymlinkEvaluation")
+    return step("share", True, "The shared folder is connected.")
 
 
 def shared_list(folder):
@@ -683,22 +831,25 @@ print(json.dumps(a))
 def login_problem(target, error, mac=False):
     """(message, command) for an ssh login that failed. Never a command that forgets a host key."""
     if "IDENTIFICATION HAS CHANGED" in error or "POSSIBLE DNS SPOOFING" in error:
-        return ("WARNING: the computer answering to this name is not the one this Mac met before. That happens after "
+        return (f"WARNING: the computer answering to this name is not the one {HERE} met before. That happens after "
                 f"{'that computer' if mac else 'Windows'} is reinstalled, but it can also be another "
                 "computer pretending. Do not continue until you know why it changed.", None)
     if "Host key verification failed" in error or "host key is known" in error:
-        return ("This Mac has not met that computer yet. On this Mac, open Terminal and run the command below. "
+        return (f"{Here} has not met that computer yet. On {HERE}, open {SHELL} and run the command below. "
                 "Check that the fingerprint matches the storage computer, type yes, then test again.",
-                "ssh " + shlex.quote(target))
+                "ssh " + quoted(target))
     if "Permission denied" in error:
         key = Path.home() / ".ssh/id_ed25519.pub"
-        where = ("On the storage computer, turn on Remote Login (System Settings > General > Sharing) and add this "
-                 "Mac's public key to ~/.ssh/authorized_keys there." if mac else
-                 "Add this Mac's public key to the allowed keys on the storage computer (OpenSSH Server; for a Windows "
+        where = ("On the storage computer, turn on Remote Login (System Settings > General > Sharing) and add "
+                 f"{HERE}'s public key to ~/.ssh/authorized_keys there." if mac else
+                 f"Add {HERE}'s public key to the allowed keys on the storage computer (OpenSSH Server; for a Windows "
                  "administrator account that file is C:\\ProgramData\\ssh\\administrators_authorized_keys).")
-        return (f"The storage computer did not accept this Mac's key. {where} The command below shows the key, or "
-                "makes one first.",
-                "cat ~/.ssh/id_ed25519.pub" if key.exists() else "ssh-keygen -t ed25519")
+        show, hint = "cat ~/.ssh/id_ed25519.pub", ""
+        if sync.WINDOWS:
+            show = 'Get-Content "$env:USERPROFILE\\.ssh\\id_ed25519.pub"'
+            hint = "" if key.exists() else " Press Enter when it asks for a passphrase: the sync cannot type one."
+        return (f"The storage computer did not accept {HERE}'s key. {where} The command below shows the key, or "
+                f"makes one first.{hint}", show if key.exists() else "ssh-keygen -t ed25519")
     last = (error.strip().splitlines() or ["no answer"])[-1][:200]
     return (f"Signing in to the storage computer did not work ({last}). Check the sign-in name, and that "
             f"{'Remote Login is on' if mac else 'OpenSSH Server is running'} on the storage "
@@ -720,17 +871,18 @@ def test_connection(q):
     server_up = ("Remote Login is on (System Settings > General > Sharing)" if mac else
                  "OpenSSH Server is running on it")
     # ssh knows what an alias in its own settings stands for.
-    found = subprocess.run(["ssh", "-G", target], capture_output=True, text=True, timeout=8).stdout
+    found = subprocess.run(["ssh", "-G", target], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=8).stdout
     ssh_config = dict(line.partition(" ")[::2] for line in found.splitlines())
     jumps = any(ssh_config.get(k, "none") != "none" for k in ("proxyjump", "proxycommand"))
     if not (jumps or sync.answers(ssh_config.get("hostname", q["host"]), ssh_config.get("port", 22))):
-        return step("reach", False, f"This Mac cannot find {q['host']}. Check that the storage computer is on and on "
+        return step("reach", False, f"{Here} cannot find {q['host']}. Check that the storage computer is on and on "
                     f"the same network (or Tailscale), and that {server_up}.")
     step("reach", True, "The storage computer answers.")
     result = remote(target, "exit")
     if result.returncode:
         return step("login", False, *login_problem(target, result.stderr, mac))
-    step("login", True, "This Mac can sign in.")
+    step("login", True, f"{Here} can sign in.")
     result = remote(target, sync.python(CHECK, q["root"]), json.dumps({"root": q["root"] + "/"}) + "\n", 45)
     try:
         pc = json.loads(result.stdout)
@@ -750,24 +902,26 @@ def test_connection(q):
         return step("folder", False, f"The storage computer has no folder {q['root']}. Check the spelling, or make "
                     f"that folder there.{disk}")
     if not pc.get("writable"):
-        return step("folder", False, f"The sign-in this Mac uses cannot write in {q['root']}: making a small test file "
+        return step("folder", False, f"The sign-in {HERE} uses cannot write in {q['root']}: making a small test file "
                     f"(.multflow-check-…) failed. On the storage computer, give that account {access} to the folder."
                     f"{disk}")
     if pc.get("left"):
-        return step("folder", False, f"The sign-in this Mac uses can create files in {q['root']} but not delete them. On "
+        return step("folder", False, f"The sign-in {HERE} uses can create files in {q['root']} but not delete them. On "
                     f"the storage computer, give that account {access}, and delete the test file {pc['left']}.{disk}")
     step("folder", True, "The media folder is there and can be written to.")
 
     mounted = "/Volumes/" + q["share"]
-    server = sync.sharing(q["address"]) and sync.server(mounted)
+    server = not sync.WINDOWS and sync.sharing(q["address"]) and sync.server(mounted)
     if not sync.sharing(q["address"]):
         how = ("turn on File Sharing (System Settings > General > Sharing) and add the media folder" if mac else
                "share the media folder and allow file sharing through its firewall")
         step("share", False, f"File sharing does not answer at {q['address']}. On the storage computer, {how}.")
-    elif not server:
+    elif sync.WINDOWS and "list" in pc:
+        windows_share(q, pc["list"], step)
+    elif not sync.WINDOWS and not server:
         step("share", False, f"The shared folder {q['share']} is not connected yet. Connect it in Finder "
              "(the button below does that) and sign in there.")
-    elif not sync.same_server(server, q["address"], q["host"], pc.get("names", [])):
+    elif not sync.WINDOWS and not sync.same_server(server, q["address"], q["host"], pc.get("names", [])):
         step("share", False, f"{q['share']} is connected from another computer ({server}). Eject it in Finder, then "
              f"connect the one at {q['address']}.")
     elif "list" not in pc:
@@ -1011,7 +1165,7 @@ def importing(q):
     total, skipped = sum(i.st_size for _, _, i in todo), len(files) - len(todo)
     os.makedirs(sync.FARM, exist_ok=True)
     if shutil.disk_usage(sync.FARM).free < total + sync.RESERVE:
-        raise ValueError(f"Not enough space on this Mac: {total / 1e9:.1f} GB to copy, "
+        raise ValueError(f"Not enough space on {HERE}: {total / 1e9:.1f} GB to copy, "
                          f"plus {sync.RESERVE / 1024**3:.0f} GB kept free. Nothing was imported.")
     copied, done, last = 0, 0, float("-inf")  # monotonic() can start near zero
 
@@ -1065,7 +1219,7 @@ def importing(q):
         if not os.path.isdir(volume):
             raise ValueError("The card was removed. " + sofar)
         if e.errno == errno.ENOSPC:
-            raise ValueError("This Mac ran out of space. " + sofar)
+            raise ValueError(f"{Here} ran out of space. " + sofar)
         raise ValueError(f"Could not copy: {e.strerror or e}. " + sofar)
     finally:
         if registers and not finished and not copied and sync.fold(project) in sync.PROJECTS:
@@ -1076,7 +1230,26 @@ def importing(q):
     emit({"result": result, "copied": copied, "skipped": skipped, "project": project})
 
 
-def run_import(q):
+def request(pipe):
+    """The request from an unbuffered pipe, so that a later "cancel" line is still in it."""
+    text = b""
+    for line in iter(pipe.readline, b""):
+        text += line
+        with contextlib.suppress(ValueError):
+            return json.loads(text.decode("utf-8-sig"))
+    return json.loads(text.decode("utf-8-sig"))
+
+
+def watch(pipe):
+    """Windows cannot send SIGTERM to a program, so the app writes "cancel" instead. End of input is not one."""
+    for line in iter(pipe.readline, b""):
+        if line.strip() == b"cancel":
+            if callable(signal.getsignal(signal.SIGTERM)):  # not once the import is over
+                signal.raise_signal(signal.SIGTERM)
+            return
+
+
+def run_import(q, pipe=None):
     def cancel(*_):
         raise Cancelled
 
@@ -1087,6 +1260,8 @@ def run_import(q):
     with only:
         before = signal.signal(signal.SIGTERM, cancel)
         try:
+            if pipe:
+                threading.Thread(target=watch, args=(pipe,), daemon=True).start()
             importing(q)
         except Cancelled:  # before the first file
             raise ValueError("Import cancelled. Nothing was copied.")
@@ -1147,6 +1322,51 @@ def settings(q):
     save_config(changes)
 
 
+IN_USE = "The card is in use. Close any window or program that shows it, then try again."
+
+
+def shell_eject(path):
+    """Explorer's Eject, which needs no administrator rights. It reports nothing, so look whether the card left."""
+    command = ("(New-Object -ComObject Shell.Application).Namespace(17).ParseName('" + path[0] + ":\\')"
+               ".InvokeVerb('Eject'); Start-Sleep 3")  # the shell stops the eject if its caller leaves at once
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    end = time.monotonic() + 10
+    while path in volumes():
+        if time.monotonic() >= end:
+            raise ValueError(IN_USE)
+        time.sleep(0.5)
+
+
+def eject(q):
+    """Windows only: the Mac app ejects by itself."""
+    if not isinstance(q, dict) or not all(isinstance(q.get(k), str) for k in ("path", "id")):
+        raise ValueError("The eject request is incomplete.")
+    # A drive letter is soon given to the next card, so both must still match.
+    if q["path"] not in volumes() or identify(q["path"]) != q["id"]:
+        raise ValueError("That card is no longer connected.")
+    remove = "Use Safely Remove Hardware in the taskbar instead."
+    handle = None
+    try:
+        with open_volume(q["path"][0], 0xC0000000) as handle:
+            for attempt in range(10):
+                try:
+                    ioctl(handle, 0x90018)  # FSCTL_LOCK_VOLUME: refused while anything has a file open
+                    break
+                except OSError:
+                    if attempt == 9:
+                        raise ValueError(IN_USE)
+                    time.sleep(0.3)
+            ioctl(handle, 0x90020)  # FSCTL_DISMOUNT_VOLUME
+            ioctl(handle, 0x2D4804, b"\0")  # IOCTL_STORAGE_MEDIA_REMOVAL: allow it
+            ioctl(handle, 0x2D4808)  # IOCTL_STORAGE_EJECT_MEDIA
+    except OSError as e:
+        if getattr(e, "winerror", None) == 5 and not handle:  # opening it takes an administrator on many drives
+            return shell_eject(q["path"])
+        raise ValueError(f"Windows could not eject the card ({e.strerror or e}). {remove}")
+
+
 def main(args):
     # The Connection page works before there is a usable config.json.
     if args == ["--connection"]:
@@ -1172,7 +1392,14 @@ def main(args):
     elif args == ["--upload"]:
         emit(upload_total())
     elif args == ["--import"]:
-        run_import(json.load(sys.stdin))
+        if sync.WINDOWS:
+            pipe = io.FileIO(0, closefd=False)
+            run_import(request(pipe), pipe)
+        else:
+            run_import(json.load(sys.stdin))
+    elif args == ["--eject"] and sync.WINDOWS:
+        eject(json.load(sys.stdin))
+        emit({"ok": True})
     elif args == ["--settings"]:
         settings(json.load(sys.stdin))
         emit({"ok": True})
@@ -1181,6 +1408,8 @@ def main(args):
 
 
 if __name__ == "__main__":
+    if sync.WINDOWS and not sys.flags.utf8_mode:  # state files would be written in the old Windows code page
+        sys.exit("Start multflow with python -X utf8. Nothing was changed.")
     try:
         main(sys.argv[1:])
     except (OSError, ValueError, subprocess.SubprocessError) as e:

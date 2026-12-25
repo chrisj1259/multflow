@@ -2,7 +2,7 @@
 
 Plug in the card and import it. Edit from `~/ResolveLocal`. Finish the project when you want the space back.
 
-On a Windows editing computer (experimental) there is no app: copy cards with Explorer into `ResolveLocal\projects\video\<project>`, and finish with [commands](setup-windows-editor.md#commands).
+On a Windows editing computer (experimental) the app is in the notification area and works the same way. See [Windows editor setup](setup-windows-editor.md) for what differs.
 
 ## 1. Import the card
 

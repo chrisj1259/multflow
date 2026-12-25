@@ -38,11 +38,8 @@ LOG = str(APP / "resolve-proxy-sync.log" if WINDOWS else Path.home() / "Library/
 SKIP = ("CacheClip/", ".resolve-backups/")
 PC = ADDRESS = REMOTE = SMB = ""  # configure() fills these from CONFIG
 FIELDS = ("host", "login", "address", "root", "share", "user")  # the connection; only login may be empty
-STRANGER = ("The media folder on the storage computer is not the one this Mac was using. Nothing was changed. "
+STRANGER = (f"The media folder on the storage computer is not the one {HERE} was using. Nothing was changed. "
             "If that is on purpose, accept it in Settings > Connection.")
-if WINDOWS:
-    STRANGER = ("The media folder on the storage computer is not the one this computer was using. Nothing was changed. "
-                "If that is on purpose, delete library.txt in the multflow folder.")
 UNHELD = set()  # names in the last file list that Windows cannot store
 LEVELS, MAPPINGS, KEEP = {}, {}, ()
 PROJECTS = frozenset()  # folded paths that are projects whatever LEVELS says
@@ -1093,7 +1090,7 @@ def change(action, folder, *confirmed):
             last = seen.get(rel, {})
             ok = last.get("status") == "done" and [last["size"], last["mtime"]] == [info.st_size, info.st_mtime_ns]
             if action == "--finish" and not ok:
-                why = "Run multflow.cmd --status to see why." if WINDOWS else "Open Projects to see why."
+                why = "Open Projects to see why."
                 raise ValueError(f"{rel} has not reached the PC yet. Nothing was cleared. {why}")
             own[Path(FARM, rel)] = rel, (info.st_size, info.st_mtime_ns)
             files.append((Path(FARM, rel), last.get("name", rel)))
@@ -1293,8 +1290,13 @@ def warnings():
 
 def notify(text):
     # Never worth failing or delaying a sync for.
-    if WINDOWS:
-        return  # no app to show it; it is in the log and in --status
+    if WINDOWS:  # the app, when it is installed beside this script; without it the log and --status have it
+        app = Path(__file__).with_name("multflow.exe")
+        if app.is_file():
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.Popen([str(app), "--note", text], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # not waited for
+        return
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         # The app shows it, so it carries multflow's name and icon instead of Script Editor's.
         subprocess.run(["/usr/bin/open", "-gjn", "--env", "MULTFLOW_NOTE=" + text,

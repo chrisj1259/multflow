@@ -950,8 +950,9 @@ class AppTest(unittest.TestCase):
 
     def test_a_broken_notification_changes_nothing(self):
         for error in (OSError(), subprocess.TimeoutExpired("osascript", 10)):
-            with patch.object(sync.subprocess, "run", side_effect=error):
+            with patch.object(sync.subprocess, "run", side_effect=error) as run:
                 sync.notify("x")
+            self.assertEqual(run.call_count, 1)  # it was tried
 
     def test_status_counts_files_in_place(self):
         files = {f"{SHOOT}/a.MP4": (b"x" * 10, 1), f"{SHOOT}/b.MP4": (b"x" * 10, 1), f"{SHOOT}/Proxy/a.mov": (b"p", 1),

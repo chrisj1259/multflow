@@ -39,6 +39,7 @@ if os.name == "nt":
     spec.loader.exec_module(sync)
     for found in (sync.FARM, sync.CONFIG, sync.CACHE, sync.LOG, sync.PREFS):
         assert SAFE in Path(found).parents, f"{found} is outside the temporary folder"
+    REQUIRE_CLOSED = sync.require_closed  # world() stands in for it
 
 
 def ssh(opts, command):
@@ -55,6 +56,13 @@ def admin_share(path):
 
 def is_folder_link(path):
     return os.path.islink(path) and bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
+
+
+def plain(path):
+    """A link target as written: without the \\\\?\\ that os.readlink puts in front. Not the product's own comparison."""
+    path = str(path)
+    path = "\\\\" + path[8:] if path.startswith("\\\\?\\UNC\\") else path.removeprefix("\\\\?\\")
+    return os.path.normcase(os.path.normpath(path))
 
 
 class World:
@@ -116,7 +124,7 @@ class WindowsSyncTest(unittest.TestCase):
     def linked(self, w, rel, target=None):
         link = w.farm / rel
         self.assertTrue(link.is_symlink(), rel)
-        self.assertTrue(sync.same_target(link, target or os.path.join(sync.REMOTE, rel)), os.readlink(link))
+        self.assertEqual(plain(os.readlink(link)), plain(target or os.path.join(sync.REMOTE, rel)))
 
     def snapshot(self, w):
         found, folders = {}, [w.farm]
@@ -180,6 +188,7 @@ class WindowsSyncTest(unittest.TestCase):
             (w.media / PROXY).unlink()
             with open(w.farm / PROXY, "rb"):
                 w.sync()  # cannot be removed yet, and stays ours
+                self.assertEqual((w.farm / PROXY).read_bytes(), b"three")
             self.assertIn(PROXY.casefold(), (w.app / "proxies.txt").read_text(encoding="utf-8"))
             w.sync()
             self.assertFalse((w.farm / PROXY).exists())
@@ -234,10 +243,24 @@ class WindowsSyncTest(unittest.TestCase):
             self.linked(w, CLIP, copy)
             new = SHOOT + "/mine.MP4"
             w.put(new, b"made here", w.farm)
-            with self.assertRaisesRegex(ValueError, "multflow.cmd --status"):
+            with self.assertRaisesRegex(ValueError, "Open Projects to see why"):
                 sync.manage("--finish", SHOOT)
             w.sync()
             w.sync()
+
+            def refused(message, *confirmed):
+                """Finish says no and leaves every file, link and pin as it was."""
+                before = self.snapshot(w), copy.read_bytes(), sync.read_set(sync.PINS)
+                with self.assertRaisesRegex(ValueError, message):
+                    sync.manage("--finish", SHOOT, *confirmed)
+                self.assertEqual((self.snapshot(w), copy.read_bytes(), sync.read_set(sync.PINS)), before)
+
+            count, size = 2, 8000 + len(b"made here")  # the cached clip and the one made here
+            refused("changed since you checked", count - 1, size)
+            refused("changed since you checked", count, size - 1)
+            running = subprocess.CompletedProcess([], 0, b"Resolve.exe   1234 Console   1   10 K\r\n", b"")
+            with patch.object(sync, "require_closed", REQUIRE_CLOSED), patch.object(sync, "tasklist", lambda: running):
+                refused("quit Resolve", count, size)
             (w.media / ".manifest.tsv").rename(w.media / "kept")
             with self.assertRaisesRegex(ValueError, "^Connect media first"):
                 sync.manage("--finish", SHOOT)
@@ -245,7 +268,7 @@ class WindowsSyncTest(unittest.TestCase):
             part = copy.with_name("other.MP4.part")
             part.write_bytes(b"unfinished")
             part.chmod(stat.S_IREAD)
-            sync.manage("--finish", SHOOT)
+            sync.manage("--finish", SHOOT, count, size)
             self.assertFalse(part.exists())
             self.assertFalse(copy.exists())
             self.linked(w, CLIP)
@@ -292,6 +315,21 @@ class WindowsSyncTest(unittest.TestCase):
             self.assertEqual(copy.read_bytes(), b"original" * 1000)
             self.linked(w, CLIP, copy)
 
+    def test_resumed_original_that_is_wrong_is_thrown_away(self):
+        with world() as w:
+            self.files(w)
+            w.sync()
+            stamp = (w.media / CLIP).stat().st_mtime_ns // 100 + TICKS
+            copy = w.app / "originals" / str(stamp) / CLIP
+            part = copy.with_name(copy.name + ".part")
+            copy.parent.mkdir(parents=True)
+            part.write_bytes(b"x" * 8000)  # the right length, the wrong bytes
+            self.cache(w)
+            self.assertFalse(copy.exists())
+            self.assertFalse(part.exists())
+            w.sync(later=24 * 3600)
+            self.assertEqual(copy.read_bytes(), b"original" * 1000)
+
     def test_folder_link_becomes_a_real_folder_and_links_change_kind(self):
         with world() as w:
             self.files(w)
@@ -308,7 +346,7 @@ class WindowsSyncTest(unittest.TestCase):
             for folder in (False, True, False):
                 sync.set_link("thing", gone, folder)
                 self.assertEqual(is_folder_link(w.farm / "thing"), folder)
-                self.assertTrue(sync.same_target(w.farm / "thing", gone))
+                self.assertEqual(plain(os.readlink(w.farm / "thing")), plain(gone))
             self.assertEqual([p.name for p in w.farm.iterdir() if p.name.startswith("tmp")], [])
 
     def test_held_folder_link_blocks_descendants(self):
@@ -434,8 +472,9 @@ class WindowsSyncTest(unittest.TestCase):
         with world() as w:
             self.files(w)
             with patch.object(sync.os, "symlink", side_effect=OSError(None, "not held", None, 1314)):
-                with self.assertRaises(OSError):
+                with self.assertRaises(OSError) as raised:
                     w.sync()
+            self.assertEqual(raised.exception.winerror, 1314)
 
     def test_lock_between_processes(self):
         with world():
@@ -506,6 +545,9 @@ class WindowsSyncTest(unittest.TestCase):
             for found in (sync.options(), sync.options("192.168.1.5")):
                 self.assertFalse([a for a in found if "Control" in a])
                 self.assertEqual(found[::2], ["-o"] * (len(found) // 2))
+                self.assertLessEqual({"StrictHostKeyChecking=yes", "BatchMode=yes", "UpdateHostKeys=no", "ConnectTimeout=10",
+                                      "ServerAliveInterval=15", "ServerAliveCountMax=3"}, set(found[1::2]))
+            self.assertLessEqual({"HostName=192.168.1.5", "HostKeyAlias=editpc"}, set(sync.options("192.168.1.5")[1::2]))
 
     def test_command_line(self):
         app = Path(ENV["LOCALAPPDATA"], "multflow")
@@ -523,7 +565,8 @@ class WindowsSyncTest(unittest.TestCase):
 
         refused = run("--selftest", mode=("-I", "-X", "utf8=0"))  # started without UTF-8 mode
         self.assertEqual((refused.returncode, "-X utf8" in refused.stderr), (1, True), refused.stderr)
-        self.assertEqual(run("--selftest").stdout.strip(), "ok")
+        passed = run("--selftest")
+        self.assertEqual((passed.returncode, passed.stdout.strip()), (0, "ok"), passed.stderr)
         self.assertEqual(run("--active").returncode, 0)  # not set up yet: quiet
         q = {"host": "editpc.invalid", "login": "", "address": "127.0.0.1", "root": "D:/Media",
              "share": "Media", "user": "you"}

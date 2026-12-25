@@ -57,7 +57,7 @@ Your network and footage will change these numbers. Uploading the originals stil
 
 You need a Mac laptop on macOS 14 or later with the Xcode command line tools, and a desktop: a Windows PC with an NVIDIA GPU, or another Mac (experimental).
 
-The editing computer can also be a Windows PC instead of a Mac. That is experimental, has no app, and Resolve on Windows has not been tested with it.
+The editing computer can also be a Windows PC instead of a Mac. That is experimental, has its own [installer](https://github.com/chrisj1259/multflow/releases?q=windows&expanded=true), and Resolve on Windows has not been tested with it.
 
 1. [Set it up](docs/setup.md), or [with a Mac as the desktop](docs/setup-mac-storage.md). Editing on Windows: [Windows editor setup](docs/setup-windows-editor.md)
 2. [Edit a shoot](docs/workflow.md)
@@ -67,7 +67,7 @@ The editing computer can also be a Windows PC instead of a Mac. That is experime
 
 - The desktop must be on and reachable to open a project. There is no offline editing.
 - Open a project on one computer at a time.
-- A Windows editing computer has no app: you copy cards with Explorer and use commands for status and finishing.
+- On a Windows editing computer, the check after a card copy can be answered from Windows' cache. Keep the card until you have a second backup.
 - On a Windows PC, proxies need an NVIDIA GPU (NVENC) for now.
 - `.mkv` and `.webm` files import, but get no proxies.
 - Files imported into Resolve from outside the shared folder, such as Downloads, stay on that computer.
