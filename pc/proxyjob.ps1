@@ -88,7 +88,8 @@ try {
   $script:newSeen = @()
   $doneFile = "$State\seen-backups.txt"
   $seen = @{}; if (Test-Path $doneFile) { Get-Content $doneFile | % { $seen[$_] = 1 } }
-  $rx = [regex]'(?i)(?:[A-Z]:\\|/Volumes/ResolveMedia/|/Users/[^/\x00-\x1f]+/ResolveLocal/)[^\x00-\x1f"<>|*?]{1,400}?\.(?:mp4|mov|mxf|m4v|mts|avi)'
+  # a Windows editing computer writes C:\Users\<name>\ResolveLocal\ or \\<server>\ResolveMedia\
+  $rx = [regex]'(?i)(?:[A-Z]:[\\/]Users[\\/][^\\/\x00-\x1f"<>|*?]+[\\/]ResolveLocal[\\/]|\\\\[^\\/\x00-\x1f"<>|*?]+[\\/]ResolveMedia[\\/]|[A-Z]:\\|/Volumes/ResolveMedia/|/Users/[^/\x00-\x1f]+/ResolveLocal/)[^\x00-\x1f"<>|*?]{1,400}?\.(?:mp4|mov|mxf|m4v|mts|avi)'
   $want = [ordered]@{}
   function Find-Clips {
     foreach ($r in $config.backupFolders) {
@@ -109,8 +110,9 @@ try {
         $txt = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes("$State\tl.bin"))
         if ($DryRun) { "backup $($f.Name): text $($txt.Length), matches $($rx.Matches($txt).Count)" }
         foreach ($m in $rx.Matches($txt)) {
-          $p = $m.Value -replace '^/(?:Volumes/ResolveMedia|Users/[^/]+/ResolveLocal)/', "$Root\" -replace '/', '\'
-          if ($p -notlike "$Root\*" -or $p -match '\\Proxy\\') { continue }
+          # only at the start: a folder with these names deeper down stays as it is
+          $p = $m.Value -replace '^(?:/Volumes/ResolveMedia|(?:[A-Z]:)?[\\/]Users[\\/][^\\/]+[\\/]ResolveLocal|\\\\[^\\/]+[\\/]ResolveMedia)[\\/]', "$Root\" -replace '/', '\'
+          if ($p -notlike "$Root\*" -or $p -match '\\(Proxy|\.\.)\\') { continue }
           # older timelines still name the folder the projects were moved from
           $moved = $config.movedFolder
           if ($moved -and $p -like "$($moved.from)\*" -and -not (Test-Path -LiteralPath $p)) {

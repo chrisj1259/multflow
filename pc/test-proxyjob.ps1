@@ -153,7 +153,7 @@ try {
   Assert (-not (Test-Path "$b\state\seen-backups.txt")) 'backup that is still being written waits'
   $hold.Dispose(); Pass
   $log = Get-Log $b
-  Assert ($log -match '(?s)made \S*new\.mov.*made \S*old\.mov.*FAILED \S*bad\.mp4.*made \S*clip\.mov') 'newest source first, moved project found'
+  Assert ($log -match '(?s)made [^\r\n]*new\.mov.*made [^\r\n]*old\.mov.*FAILED [^\r\n]*bad\.mp4.*made [^\r\n]*clip\.mov') 'newest source first, moved project found'
   Assert ((Get-Tries) -eq '1' -and -not (Test-Seen)) 'backup stays unseen while a clip has tries left'
   Assert ((Read-Clip "$b\state\seen-backups.txt") -match 'Timeline\.2') 'timeline without video is done'
   $before = [IO.File]::GetLastWriteTimeUtc("$b\share\.manifest.tsv")
@@ -175,6 +175,28 @@ try {
   Set-Content "$b\state\clips.tsv" "x`ty`tnot-a-number`t1"
   $r = Start-Job1 $b; $null = $r.WaitForExit(30000)
   Assert ($r.ExitCode -ne 0 -and (Get-Activity $b) -eq 'idle 0') 'a broken job reports idle'
+
+  # --- timeline paths written by a Windows editing computer
+  $w = New-Box 'w'; $share = "$w\share"
+  $timeline = "$share\.resolve-backups\mac\project\timeline"
+  New-Item -ItemType Directory $timeline, "$share\empty", "$share\clips", "$share\sub\Users\x\ResolveLocal" | Out-Null
+  $made = 'clips\local', 'clips\mixed', 'clips\forward', 'clips\unc', 'clips\ip', 'clips\mac', 'sub\Users\x\ResolveLocal\deep'
+  $left = 'clips\other', 'clips\videos', 'deep'
+  foreach ($n in $made + $left + '..\outside') { Put "$share\$n.mp4" 'ok 1' }
+  [IO.File]::WriteAllText("$testRoot\t.txt", ((
+    'C:\Users\you\ResolveLocal\clips\local.mp4', 'C:\Users\you\ResolveLocal/clips/mixed.mp4',
+    'c:/users/Some One/resolvelocal/clips/forward.mp4', '\\editpc\ResolveMedia\clips\unc.mp4',
+    '\\100.64.0.10\resolvemedia\clips\ip.mp4', '/Users/someone/ResolveLocal/clips/mac.mp4',
+    "$share\sub\Users\x\ResolveLocal\deep.mp4", '\\editpc\Other\clips\other.mp4',
+    'C:\Users\you\Videos\clips\videos.mp4', '\\editpc\ResolveMedia\..\outside.mp4') -join "`n"))
+  & "$testRoot\bin\zstd.exe" -q -f "$testRoot\t.txt" -o "$testRoot\t.zst"
+  [IO.File]::WriteAllBytes("$timeline\Timeline.1", [byte[]](,0 * 8 + [IO.File]::ReadAllBytes("$testRoot\t.zst")))
+  $r = Start-Job1 $w "-Folder `"$share\empty`""
+  Assert ($r.WaitForExit(60000) -and $r.ExitCode -eq 0) 'pass over Windows paths'
+  function Test-Proxy($n) { Test-Path ("$share\" + (Split-Path "$n.mp4") + "\Proxy\" + (Split-Path $n -Leaf) + '.mov') }
+  foreach ($n in $made) { Assert (Test-Proxy $n) "proxy for $n" }
+  foreach ($n in $left) { Assert (-not (Test-Proxy $n)) "no proxy for $n" }
+  Assert (-not (Test-Path "$w\Proxy")) 'a path with .. stays inside the media folder'
 
   # --- bad settings: one message, nothing written
   $c = New-Box 'c'; Remove-Item "$c\state\watch-video"; Remove-Item "$c\state"

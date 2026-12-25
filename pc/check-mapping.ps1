@@ -1,4 +1,4 @@
-# Reports whether Resolve on this PC still translates the Mac's folder names. Read only.
+# Reports whether Resolve on this PC still translates the editing computer's folder names. Read only.
 # Resolve keeps the list in two files and rewrites the first from the second when preferences are saved.
 param([string]$Preferences = "$env:APPDATA\Blackmagic Design\DaVinci Resolve\Preferences")
 $ErrorActionPreference = "Stop"

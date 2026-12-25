@@ -360,6 +360,24 @@ class Encode(Box):
         self.assertIn("Timeline.1", (job.STATE / "seen-backups.txt").read_text())
         self.assertFalse(self.proxy("clients/Proxy/skip.mov").exists())
 
+    def test_paths_from_a_windows_editor(self):
+        def found(*paths):
+            return [os.path.relpath(p, self.root) for p in self.job.paths_in("\x01".join(paths))]
+
+        self.assertEqual(found("C:\\Users\\you\\ResolveLocal\\clients\\a.mov",
+                               "d:/users/Some One/resolvelocal/clients/b.mov",
+                               "C:\\Users\\you\\ResolveLocal/clients\\c.mov",
+                               "\\\\editpc\\ResolveMedia\\clients\\d.mov",
+                               "\\\\100.64.0.10\\resolvemedia\\clients\\e.mov"),
+                         [f"clients/{n}.mov" for n in "abcde"])
+        self.assertEqual(found("\\\\editpc\\Other\\a.mov", "C:\\Users\\you\\Videos\\a.mov", "D:\\Media\\a.mov",
+                               "C:\\Users\\you\\ResolveLocal\\..\\outside.mov",
+                               "\\\\editpc\\ResolveMedia\\clients\\Proxy\\a.mov"), [])
+        # Mac forms keep a backslash, which can be part of a file name; a folder with these names deeper down stays
+        self.assertEqual(found("/Volumes/ResolveMedia/clients/a\\b.mov",
+                               f"{self.root}/sub/Users/x/ResolveLocal/c.mov"),
+                         ["clients/a\\b.mov", "sub/Users/x/ResolveLocal/c.mov"])
+
     def test_folder(self):
         self.clip("projects/video/a/x.mov")
         self.job.run(str(self.video))
