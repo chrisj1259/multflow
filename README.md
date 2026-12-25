@@ -4,13 +4,13 @@
 
 **One DaVinci Resolve project. Two computers. Nothing to relink.**
 
-[Set up](docs/setup.md) · [Edit a shoot](docs/workflow.md) · [How it works](docs/how-it-works.md) · [Limits](#limits)
+[Download for macOS](https://github.com/chrisj1259/multflow/releases/latest) · [Set up](docs/setup.md) · [Edit a shoot](docs/workflow.md) · [How it works](docs/how-it-works.md) · [Limits](#limits)
 
 </div>
 
 Plug a camera card into your Mac laptop. multflow copies the clips, checks them and uploads them to your desktop, a Windows PC or another Mac. Proxies are made there and come back by themselves. Your media stays on your own machines, and it works with the free version of Resolve.
 
-> **Status: early.** It runs on one real setup so far (Windows 11 with an NVIDIA card, Apple Silicon Mac, free Resolve 21). A Mac as the desktop, or a Windows PC as the editing computer, is new and experimental. Setup is manual and expects you to be comfortable with a terminal.
+> **Status: early.** It runs on one real setup so far (Windows 11 with an NVIDIA card, Apple Silicon Mac, free Resolve 21). A Mac as the desktop, or a Windows PC as the editing computer, is new and experimental. Media and Resolve setup use a terminal.
 
 ## Features
 
@@ -55,7 +55,7 @@ Your network and footage will change these numbers. Uploading the originals stil
 
 ## Get started
 
-You need a Mac laptop on macOS 14 or later with the Xcode command line tools, and a desktop: a Windows PC with an NVIDIA GPU, or another Mac (experimental).
+You need a Mac laptop on macOS 14 or later (Apple silicon or Intel) with the Xcode command line tools, and a desktop: a Windows PC with an NVIDIA GPU, or another Mac (experimental).
 
 The editing computer can also be a Windows PC instead of a Mac. That is experimental, has its own [installer](https://github.com/chrisj1259/multflow/releases?q=windows&expanded=true), and Resolve on Windows has not been tested with it.
 

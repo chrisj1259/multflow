@@ -1,0 +1,35 @@
+name: macOS installer
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/mac-release.yml'
+      - 'mac/**'
+      - 'tools/*mac-*.swift'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test the macOS scripts
+        run: |
+          export HOME="$(mktemp -d)"
+          python3 -m unittest discover -s mac
+      - name: Build the universal macOS installer
+        run: |
+          test_key="$(swift tools/sign-mac-release.swift generate)"
+          MULTFLOW_UPDATE_PRIVATE_KEY="$test_key" mac/package-release.sh 0.0.0 "$RUNNER_TEMP/dist"
+      - name: Verify the update and installer
+        run: |
+          /usr/bin/ditto -x -k "$RUNNER_TEMP/dist/multflow-macos.zip" "$RUNNER_TEMP/unpacked"
+          app="$RUNNER_TEMP/unpacked/Install multflow/multflow.app"
+          codesign --verify --strict "$app"
+          architectures="$(lipo -archs "$app/Contents/MacOS/multflow")"
+          [[ " $architectures " == *" arm64 "* && " $architectures " == *" x86_64 "* ]]
+          public_key="$(plutil -extract MultflowUpdatePublicKey raw "$app/Contents/Info.plist")"
+          swiftc -parse-as-library mac/Updates.swift tools/test-mac-update.swift -o "$RUNNER_TEMP/test-mac-update"
+          "$RUNNER_TEMP/test-mac-update" "$RUNNER_TEMP/dist/multflow-macos-update.json" "$RUNNER_TEMP/dist/multflow-macos.zip" "$public_key"
