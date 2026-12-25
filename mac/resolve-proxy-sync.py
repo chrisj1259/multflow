@@ -11,19 +11,39 @@ reading /Volumes, and the symlinks only need the mount for Resolve, which has ac
 from pathlib import Path
 import shutil, json, base64, hashlib, ipaddress, re, socket, threading, unicodedata, urllib.parse, zlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-import contextlib, fcntl, functools, os, signal, stat, subprocess, sys, tempfile, time
+import contextlib, errno, functools, os, signal, stat, subprocess, sys, tempfile, time
 
-CACHE = Path.home() / "Library/Application Support/multflow/originals"
+WINDOWS = os.name == "nt"  # an editing computer that runs Windows (experimental)
+if WINDOWS:
+    import ctypes, msvcrt
+
+    class Popen(subprocess.Popen):  # under pythonw every console program would open its own window
+        def __init__(self, *args, **kwargs):
+            kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+            super().__init__(*args, **kwargs)
+
+    subprocess.Popen = Popen  # subprocess.run uses it too
+    APP = Path(os.environ["LOCALAPPDATA"], "multflow")
+else:
+    import fcntl
+    APP = Path.home() / "Library/Application Support/multflow"
+HERE = "this computer" if WINDOWS else "this Mac"  # in messages
+CACHE = APP / "originals"
 PINS = CACHE.parent / "pins.txt"
 MANIFEST = CACHE.parent / "manifest.tsv"
 CONFIG = CACHE.parent / "config.json"
+CONFIG_CODING = "utf-8-sig" if WINDOWS else None  # Notepad and PowerShell may add a BOM
 FARM = str(Path.home() / "ResolveLocal")
-LOG = str(Path.home() / "Library/Logs/resolve-proxy-sync.log")
+LOG = str(APP / "resolve-proxy-sync.log" if WINDOWS else Path.home() / "Library/Logs/resolve-proxy-sync.log")
 SKIP = ("CacheClip/", ".resolve-backups/")
 PC = ADDRESS = REMOTE = SMB = ""  # configure() fills these from CONFIG
 FIELDS = ("host", "login", "address", "root", "share", "user")  # the connection; only login may be empty
 STRANGER = ("The media folder on the storage computer is not the one this Mac was using. Nothing was changed. "
             "If that is on purpose, accept it in Settings > Connection.")
+if WINDOWS:
+    STRANGER = ("The media folder on the storage computer is not the one this computer was using. Nothing was changed. "
+                "If that is on purpose, delete library.txt in the multflow folder.")
+UNHELD = set()  # names in the last file list that Windows cannot store
 LEVELS, MAPPINGS, KEEP = {}, {}, ()
 PROJECTS = frozenset()  # folded paths that are projects whatever LEVELS says
 CONFIRMED = frozenset()  # top folders whose grouping the person has decided
@@ -35,7 +55,8 @@ CHOICES = {"menu_icon": ("always", "needed"), "card_action": ("notify", "import"
            "shoot_gap_hours": range(1, 25), "reserve_gb": range(5, 501)}
 PREF = dict(DEFAULTS)
 READ_AT = None  # config.json's time when configure() read it
-PREFS = Path.home() / "Library/Preferences/Blackmagic Design/DaVinci Resolve"
+PREFS = (Path(os.environ["APPDATA"], "Blackmagic Design/DaVinci Resolve/Preferences") if WINDOWS
+         else Path.home() / "Library/Preferences/Blackmagic Design/DaVinci Resolve")
 VIDEO = (".mp4", ".mov", ".mxf", ".avi", ".mts", ".m4v")
 UPLOAD = VIDEO + (".mkv", ".webm", ".wav", ".mp3", ".aac", ".m4a", ".aif", ".aiff", ".flac", ".ogg", ".opus", ".wma",
                   ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".heic", ".webp", ".gif", ".bmp", ".psd", ".exr", ".dpx",
@@ -46,6 +67,8 @@ QUIET = 10      # seconds a new local file must be unchanged before it is upload
 TAILSCALE = next((p for p in ("/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale",
                               "/Applications/Tailscale.app/Contents/MacOS/Tailscale") if os.path.exists(p)),
                  "/usr/local/bin/tailscale")
+if WINDOWS:
+    TAILSCALE = shutil.which("tailscale") or r"C:\Program Files\Tailscale\tailscale.exe"
 RESERVE = 30 * 1024**3
 PASS = 60       # seconds before a pass pauses its originals and lets the app in
 SETTLE = 120    # seconds between the two observations of a new original
@@ -132,12 +155,14 @@ def configure():
     global PC, ADDRESS, REMOTE, SMB, LEVELS, MAPPINGS, KEEP, PREF, RESERVE, READ_AT, PROJECTS, CONFIRMED
     try:
         READ_AT = CONFIG.stat().st_mtime_ns  # before reading: a save in between must still be seen
-        c = json.loads(CONFIG.read_text())
+        c = json.loads(CONFIG.read_text(encoding=CONFIG_CODING))
         q, levels, mappings, keep = checked(c)
     except (OSError, ValueError, AttributeError) as e:
         sys.exit(f"multflow settings problem in {CONFIG}: {e}. Nothing was changed.")
     target = f"{q['login']}@{q['host']}" if q["login"] else q["host"]
     PC, ADDRESS, REMOTE, LEVELS = f"{target}:{q['root']}/", q["address"], "/Volumes/" + q["share"], levels
+    if WINDOWS:  # nothing is mounted: links go straight to the share
+        REMOTE = "\\\\" + q["address"] + "\\" + q["share"]
     MAPPINGS = {os.path.expanduser(k): v for k, v in mappings.items()}
     KEEP = tuple(k + "/" for k in keep)
     PREF, PROJECTS = preferences(c), registered(c)
@@ -148,6 +173,8 @@ def configure():
 
 def server(remote=None):
     """Address the share is mounted from, or None. Asks the mount table, since touching a dead share can hang."""
+    if WINDOWS:  # nothing is mounted, so the question is whether the storage computer answers
+        return ADDRESS if sharing(ADDRESS) else None
     table = subprocess.run(["/sbin/mount"], capture_output=True, text=True).stdout
     found = re.search(rf"^//(?:[^@/]*@)?([^/]+)/.* on {re.escape(remote or REMOTE)} \(", table, re.M)
     return found and found.group(1)
@@ -158,6 +185,12 @@ def sharing(address, tries=1):
 
 
 def answers(address, port):
+    if WINDOWS:
+        try:
+            with socket.create_connection((address, port), 3):
+                return True
+        except (OSError, UnicodeError):
+            return False
     try:  # -G bounds the connection, the timeout a name that never resolves
         return subprocess.run(["/usr/bin/nc", "-z", "-G", "3", address, str(port)],
                               capture_output=True, timeout=10).returncode == 0
@@ -257,6 +290,8 @@ def numeric(name):
 def mount():
     """Connect the share with the password from the login Keychain, directly at home and by Tailscale elsewhere.
     False while the PC is away."""
+    if WINDOWS:  # never unmounts or asks for a password: Windows keeps the login the person saved
+        return bool(server())
     now = server()
     # A computer name may come back in another case or with a final dot.
     if now and now.casefold().rstrip(".") != ADDRESS.casefold().rstrip("."):
@@ -297,9 +332,12 @@ def options(ip=None):
               "-o", "ConnectTimeout=2",
               "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=2",
               "-o", "ControlPersist=60"] if ip else []
-    return direct + ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+    found = direct + ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
                      "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=auto",
                      "-o", "ControlPath=~/.ssh/ff-%C", "-o", "ControlPersist=20"]
+    if WINDOWS:  # Windows OpenSSH cannot share connections, and can hang when asked to
+        found = [a for i in range(0, len(found), 2) if not found[i + 1].startswith("Control") for a in found[i:i + 2]]
+    return found
 
 
 def ssh(opts, command):
@@ -325,7 +363,10 @@ def lan():
             ip = None
             try:
                 found = peer_address(ADDRESS)
-                if found:
+                if found and WINDOWS:  # a private address that ssh reaches with the pinned host key is enough
+                    if ipaddress.IPv4Address(found).is_private and reachable(found):
+                        ip = found
+                elif found:
                     path = subprocess.run(["/sbin/route", "-n", "get", found], capture_output=True, text=True,
                                           check=True, timeout=5).stdout
                     if (ipaddress.IPv4Address(found).is_private and "gateway:" not in path
@@ -350,6 +391,14 @@ def transfer(send):
 
 
 def fetch(rel, dest):
+    if WINDOWS:  # not scp: older ones split a name with spaces
+        def send(opts):
+            with open(dest, "wb") as f:  # from the start again on the other route
+                subprocess.run(ssh(opts, python(SEND)), check=True, stdout=f, stderr=subprocess.PIPE, timeout=4 * 3600,
+                               input=json.dumps({"root": PC.partition(":")[2], "rel": rel, "offset": 0,
+                                                 "share": 0}).encode() + b"\n")
+        transfer(send)
+        return
     # scp joins the shared connection but never starts one; lan() and Feed do.
     # It also expands remote globs, so "[x]" could silently fetch a sibling.
     target, _, root = PC.partition(":")
@@ -373,12 +422,18 @@ def python(script, root=None):
     return program + ' -I -c "import base64;exec(base64.b64decode(\'' + encoded + '\'))"'
 
 
+def broken(e):
+    """A write to a program that already ended. Windows calls that an invalid argument."""
+    return isinstance(e, BrokenPipeError) or WINDOWS and isinstance(e, OSError) and e.errno == errno.EINVAL
+
+
 def ask(proc, **data):
     try:
         proc.stdin.write(json.dumps({"root": PC.partition(":")[2], **data}).encode() + b"\n")
         proc.stdin.close()
-    except BrokenPipeError:
-        pass  # ssh already failed; its exit code says so
+    except OSError as e:  # ssh already failed; its exit code says so
+        if not broken(e):
+            raise
 
 
 def windows(script, paths, timeout=3600):
@@ -528,7 +583,7 @@ compare()
 
 def upload(rel, stop, opts):
     """Send one new local file. The PC names it only when all of it matches. Returns the PC's answer, or None when stop() asked for a pause."""
-    with open(os.open(os.path.join(FARM, rel), os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+    with open(os.open(os.path.join(FARM, rel), os.O_RDONLY | (os.O_BINARY if WINDOWS else os.O_NOFOLLOW)), "rb") as f:
         info, h = os.fstat(f.fileno()), hashlib.sha256()
         for block in iter(lambda: f.read(1024 * 1024), b""):
             h.update(block)
@@ -559,7 +614,9 @@ def upload(rel, stop, opts):
                 proc.stdin.flush()
                 answer = json.loads(proc.stdout.readline())
             return {**answer, "size": info.st_size, "mtime": info.st_mtime_ns}
-        except (BrokenPipeError, ValueError):
+        except (OSError, ValueError) as e:
+            if not (isinstance(e, ValueError) or broken(e)):
+                raise
             proc.kill()
             raise subprocess.CalledProcessError(proc.wait(), "ssh", stderr=proc.stderr.read())
         finally:
@@ -567,7 +624,7 @@ def upload(rel, stop, opts):
             proc.wait()
             for pipe in (proc.stdout, proc.stderr):
                 pipe.close()
-            with contextlib.suppress(BrokenPipeError):
+            with contextlib.suppress(OSError if WINDOWS else BrokenPipeError):
                 proc.stdin.close()
 
 
@@ -636,12 +693,22 @@ while True:
 """
 
 
+def replace(src, dst):
+    """os.replace. On Windows virus scanners and readers hold a file for a moment, so try again."""
+    for pause in (0.1, 0.3, 1) if WINDOWS else ():
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            time.sleep(pause)
+    os.replace(src, dst)
+
+
 def write(path, text):
     """All of text or the old file, never half of it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".new")
     tmp.write_text(text)
-    tmp.replace(path)
+    replace(tmp, path)
 
 
 def same_library(seen):
@@ -711,7 +778,7 @@ class Feed:
         MANIFEST.parent.mkdir(parents=True, exist_ok=True)
         tmp = MANIFEST.with_suffix(".new")
         tmp.write_bytes(data)
-        tmp.replace(MANIFEST)
+        replace(tmp, MANIFEST)
         self.until = time.monotonic() + ACTIVE
         return True
 
@@ -781,7 +848,7 @@ def save_set(path, values):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".new")
     tmp.write_text("".join(x + "\n" for x in sorted(values)))
-    tmp.replace(path)
+    replace(tmp, path)
 
 
 def finish_regroup():
@@ -791,7 +858,7 @@ def finish_regroup():
     if not journal.exists():
         return
     j = json.loads(journal.read_text())
-    if {fold(p) for p in j["chosen"]} <= registered(json.loads(CONFIG.read_text())):
+    if {fold(p) for p in j["chosen"]} <= registered(json.loads(CONFIG.read_text(encoding=CONFIG_CODING))):
         known = PINS.with_name("projects.txt")
         save_set(known, read_set(known) - set(j["split"]) | set(j["known"]))
         save_set(PINS, read_set(PINS) - set(j["split"]) | set(j["pins"]))
@@ -947,11 +1014,24 @@ print(json.dumps(result))
 """, paths, timeout=120)
 
 
+def tasklist():
+    """Windows' list of running Resolve programs, as bytes: its other words are in the system's language."""
+    return subprocess.run(["tasklist", "/nh", "/fi", "imagename eq Resolve.exe"], stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=60)
+
+
 def resolve_open():
+    if WINDOWS:
+        return b"resolve.exe" in tasklist().stdout.lower()
     return subprocess.run(["/usr/bin/pgrep", "-x", "Resolve"], stdout=subprocess.DEVNULL).returncode == 0
 
 
 def require_closed():
+    if WINDOWS:  # tasklist succeeds with and without a match, so both must be looked at
+        found = tasklist()
+        if found.returncode or not found.stdout.strip() or b"resolve.exe" in found.stdout.lower():
+            raise ValueError("Save and quit Resolve on this computer first.")
+        return
     if subprocess.run(["/usr/bin/pgrep", "-x", "Resolve"], stdout=subprocess.DEVNULL).returncode != 1:
         raise ValueError("Save and quit Resolve on the Mac first.")
 
@@ -992,7 +1072,8 @@ def change(action, folder, *confirmed):
             last = seen.get(rel, {})
             ok = last.get("status") == "done" and [last["size"], last["mtime"]] == [info.st_size, info.st_mtime_ns]
             if action == "--finish" and not ok:
-                raise ValueError(f"{rel} has not reached the PC yet. Nothing was cleared. Open Projects to see why.")
+                why = "Run multflow.cmd --status to see why." if WINDOWS else "Open Projects to see why."
+                raise ValueError(f"{rel} has not reached the PC yet. Nothing was cleared. {why}")
             own[Path(FARM, rel)] = rel, (info.st_size, info.st_mtime_ns)
             files.append((Path(FARM, rel), last.get("name", rel)))
     size = sum(p.stat().st_size for p, _ in files)
@@ -1007,8 +1088,9 @@ def change(action, folder, *confirmed):
     if confirmed and [int(n) for n in confirmed] != [len(files), size]:
         raise ValueError("This project changed since you checked it. Nothing was cleared. Try Finish again.")
     require_closed()
-    if not os.path.ismount(REMOTE):
-        raise ValueError(f"Connect {os.path.basename(REMOTE)} first.")
+    # A Windows share name always looks mounted, so ask for the file that only a media folder has.
+    if not (os.path.isfile(os.path.join(REMOTE, ".manifest.tsv")) if WINDOWS else os.path.ismount(REMOTE)):
+        raise ValueError(f"Connect {os.path.basename(REMOTE.replace(os.sep, '/'))} first.")
     try:
         library = windows_library()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
@@ -1043,7 +1125,7 @@ def change(action, folder, *confirmed):
             if version(path) != seen[path]:  # again, right before it goes
                 raise ValueError(f"{rel} changed during the cleanup.")
             link = Path(FARM) / rel
-            if path not in own and link.is_symlink() and os.readlink(link) == str(path):
+            if path not in own and link.is_symlink() and same_target(link, path):
                 set_link(rel, os.path.join(REMOTE, rel))
             path.unlink()
             cleared += seen[path][0]
@@ -1060,6 +1142,16 @@ def change(action, folder, *confirmed):
     print(f"Finished. Cleared {size / 1e9:.2f} GB of local copies. Files and proxies on the storage computer are unchanged.")
 
 
+def junction(path):
+    """A Windows junction. Python before 3.12 takes it for a plain folder, yet it can lead anywhere."""
+    if not WINDOWS:
+        return False
+    try:
+        return os.lstat(path).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except OSError:
+        return False
+
+
 def local_files():
     """(relative path, stat) of media that lives in ResolveLocal itself: not links, caches or proxies."""
     folders = [FARM]
@@ -1068,12 +1160,15 @@ def local_files():
             for item in items:
                 if item.name.startswith(".") or item.name.lower() in ("proxy", "proxymedia", "cacheclip"):
                     continue
+                if junction(item.path):
+                    continue
                 if item.is_dir(follow_symlinks=False):
                     folders.append(item.path)
                 elif item.is_file(follow_symlinks=False) and item.name.lower().endswith(UPLOAD):
-                    info = item.stat(follow_symlinks=False)
+                    # Windows lists sizes and times that can be old.
+                    info = os.lstat(item.path) if WINDOWS else item.stat(follow_symlinks=False)
                     if info.st_size:  # some programs create an empty file first
-                        yield os.path.relpath(item.path, FARM), info
+                        yield os.path.relpath(item.path, FARM).replace(os.sep, "/"), info
 
 
 def fold(rel):
@@ -1091,7 +1186,7 @@ def uploads(new=None):
     if new is not None:
         new = {rel: u for rel, u in new.items() if os.path.lexists(os.path.join(FARM, rel))}
         path.with_suffix(".new").write_text(json.dumps(new, indent=1))
-        path.with_suffix(".new").replace(path)
+        replace(path.with_suffix(".new"), path)
     return json.loads(path.read_text()) if path.exists() else {}
 
 
@@ -1103,6 +1198,15 @@ def gives_way():
 
 
 def being_written(path):
+    if WINDOWS:  # only reading is shared, so this open fails while anyone has the file open for writing
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.restype = ctypes.c_void_p
+        name = ctypes.c_wchar_p("\\\\?\\" + os.path.abspath(path))
+        handle = k.CreateFileW(name, 0x80000000, 1, None, 3, 0, None)
+        if handle == ctypes.c_void_p(-1).value:
+            return ctypes.get_last_error() == 32
+        k.CloseHandle(ctypes.c_void_p(handle))
+        return False
     out = subprocess.run(["/usr/sbin/lsof", "-w", "-F", "a", "--", path], capture_output=True, text=True).stdout
     return any(line in ("aw", "au") for line in out.splitlines())
 
@@ -1121,6 +1225,8 @@ def to_upload(entries, stamps, uploading=True):
             elif last.get("pc") == there or last["status"] == "done" and there is None:
                 continue
         # Only counting skips lsof: one process per file is far too slow after a card import.
+        if WINDOWS and 0 <= now - info.st_mtime < QUIET:  # there st_ctime is when the file was created
+            continue
         if now - info.st_ctime >= QUIET and not (uploading and being_written(os.path.join(FARM, rel))):
             found.append((info.st_size, rel))
     return sorted(found)
@@ -1138,9 +1244,14 @@ def mapping_problems():
                 if m:
                     number, mapped = m.group(1, 2) if name == "config.dat" else m.group(2, 1)
                     rows.setdefault(number, {})[bool(mapped)] = m.group(3).strip()
+        if WINDOWS:  # Resolve may write the local folder with other slashes or another case
+            for row in rows.values():
+                if False in row:
+                    row[False] = os.path.normcase(os.path.normpath(row[False]))
         for folder, target in MAPPINGS.items():
-            if {False: folder, True: target} not in rows.values():
-                problems.append(f"Resolve on this Mac lost its folder mapping {folder} to {target} ({name}). "
+            local = os.path.normcase(os.path.normpath(folder)) if WINDOWS else folder
+            if {False: local, True: target} not in rows.values():
+                problems.append(f"Resolve on {HERE} lost its folder mapping {folder} to {target} ({name}). "
                                 "Clips may show as offline.")
     return problems
 
@@ -1153,11 +1264,14 @@ def warnings():
              if u["status"] in text and u.get("tries", 3) >= 3 and os.path.lexists(os.path.join(FARM, rel))]
     other = PINS.with_name("othershare.txt")
     return ([STRANGER] * PINS.with_name("stranger.txt").exists() + ([other.read_text()] if other.exists() else [])
-            + mapping_problems() + found)
+            + mapping_problems() + found
+            + [f"Windows cannot store this name, so it is not here: {rel}" for rel in sorted(UNHELD)])
 
 
 def notify(text):
     # Never worth failing or delaying a sync for.
+    if WINDOWS:
+        return  # no app to show it; it is in the log and in --status
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         # The app shows it, so it carries multflow's name and icon instead of Script Editor's.
         subprocess.run(["/usr/bin/open", "-gjn", "--env", "MULTFLOW_NOTE=" + text,
@@ -1211,7 +1325,7 @@ def real(rel):
             mode = os.lstat(path).st_mode
         except OSError:
             return False
-        if stat.S_ISLNK(mode):
+        if stat.S_ISLNK(mode) or junction(path):
             return False
     return stat.S_ISREG(mode)
 
@@ -1261,9 +1375,9 @@ def survey():
 def status():
     connected, mounted, entries, stamps, problems, waiting = survey()
     lines = ["The PC is connected." if connected else
-             "The PC cannot be reached. Clips already on this Mac still work, and multflow carries on when it is back."]
+             f"The PC cannot be reached. Clips already on {HERE} still work, and multflow carries on when it is back."]
     if not mounted:
-        lines.append(f"{os.path.basename(REMOTE)} is not connected.")
+        lines.append(f"{os.path.basename(REMOTE.replace(os.sep, '/'))} is not connected.")
     folders = sorted(read_set(PINS)) + [k.rstrip("/") for k in KEEP]
     counts = count(folders, entries, stamps)
     for folder in folders:
@@ -1273,10 +1387,10 @@ def status():
         text = f"{os.path.basename(folder)}: "
         if c["clips"]:
             text += f"{c['ready']} of {c['clips']} clips ready to edit. "
-        text += f"{c['local_files']} of {c['files']} full-size files on this Mac"
+        text += f"{c['local_files']} of {c['files']} full-size files on {HERE}"
         lines.append(text + (f", about {c['left_bytes'] / 1e9:.1f} GB to go." if c["local_files"] < c["files"] else "."))
     if waiting:
-        lines.append(f"{waiting} new file{'s' if waiting > 1 else ''} on this Mac still to upload.")
+        lines.append(f"{waiting} new file{'s' if waiting > 1 else ''} on {HERE} still to upload.")
     return "\n\n".join(lines + problems)
 
 
@@ -1294,17 +1408,54 @@ def overview():
             "problems": problems, "waiting": waiting}
 
 
-def set_link(node, target):
+def same_target(link, target):
+    r"""Whether link points at target. Windows answers with a \\?\ prefix, and its names have no case."""
+    found = os.readlink(link)
+    if not WINDOWS:
+        return found == str(target)
+
+    def plain(path):
+        path = str(path)
+        if path.startswith("\\\\?\\UNC\\"):
+            path = "\\\\" + path[8:]
+        elif path.startswith("\\\\?\\"):
+            path = path[4:]
+        return os.path.normcase(os.path.normpath(path))
+
+    return plain(found) == plain(target)
+
+
+def set_link(node, target, folder=False):
     p = os.path.join(FARM, node)
+    # Windows has two kinds of link and must be told which, also while the share is away.
+    folder, was_folder = WINDOWS and folder, False
     if os.path.islink(p):
-        if os.readlink(p) == str(target):
+        was_folder = WINDOWS and bool(os.lstat(p).st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
+        if same_target(p, target) and folder == was_folder:
             return
     elif os.path.exists(p):
         return  # Leave files Resolve created alone.
     with tempfile.TemporaryDirectory(dir=os.path.dirname(p)) as staging:
         tmp = os.path.join(staging, "link")
-        os.symlink(target, tmp)
+        if WINDOWS:
+            os.symlink(os.path.normpath(target), tmp, target_is_directory=folder)
+            # A folder link cannot replace or be replaced. Made first, so a refusal keeps the old one.
+            if (folder or was_folder) and os.path.islink(p):
+                os.unlink(p)
+        else:
+            os.symlink(target, tmp)
         os.replace(tmp, p)
+
+
+@contextlib.contextmanager
+def skipping(what):
+    """On Windows one path that is too long or in use must not end the whole pass."""
+    try:
+        yield
+    except OSError as e:
+        if not WINDOWS or getattr(e, "winerror", None) == 1314:  # no right to make links: that is every path
+            raise
+        log(f"skipped {what}: {e}")
 
 
 def settled_path():
@@ -1330,6 +1481,7 @@ def parse(manifest):
     if not lines:
         raise ValueError("empty manifest")
     entries, stamps = {}, {}
+    UNHELD.clear()
     for line in lines:
         if not line:
             continue  # all an empty library's list holds
@@ -1337,6 +1489,12 @@ def parse(manifest):
         if not rel or any(part in ("", ".", "..") for part in rel.split("/")):
             raise ValueError("invalid manifest path")
         if rel.startswith(SKIP) or os.path.basename(rel).startswith((".DS_Store", "._")):
+            continue
+        # Only a Mac storage computer can hold these. "C:/x" would even leave ResolveLocal.
+        if WINDOWS and any(re.search(r'[<>:"|?*\\\x00-\x1f]', n) or n[-1] in ". "
+                           or re.match(r"(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])\s*(\.|$)",
+                                       n, re.I) for n in rel.split("/")):
+            UNHELD.add(rel)
             continue
         entries[rel] = int(size)
         if stamp:
@@ -1359,7 +1517,7 @@ def sync(feed):
 
     # Keep previously expanded directories usable when unpinning or when the
     # last proxy disappears. Never descend into symlinks or Resolve's caches.
-    existing = set()
+    existing, junctions = set(), set()
     for rel in entries:
         parts = rel.split("/")[:-1]
         for i in range(1, len(parts) + 1):
@@ -1367,29 +1525,39 @@ def sync(feed):
             if node in existing:
                 continue
             path = os.path.join(FARM, node)
+            if junction(path):
+                junctions.add(node + "/")
+                break
             if os.path.islink(path) or not os.path.isdir(path):
                 break
             existing.add(node)
+    if junctions:  # the person's own junction: nothing is written through it
+        entries = {r: n for r, n in entries.items() if not r.startswith(tuple(junctions))}
+    if WINDOWS:
+        existing |= {"projects", "projects/video"}  # copies made in Explorer go there, so never a link
     real_dirs, links = plan(entries, pinned, existing)
 
     for d in sorted(real_dirs):
         p = os.path.join(FARM, d)
-        if os.path.islink(p):
-            os.unlink(p)
-        os.makedirs(p, exist_ok=True)
+        with skipping(d):
+            if os.path.islink(p):
+                os.unlink(p)
+            os.makedirs(p, exist_ok=True)
     missing = []
     for node in links:
         target = os.path.join(REMOTE, node)
         own = os.path.join(FARM, node)
-        if os.path.isfile(own) and not os.path.islink(own):
-            continue  # made on this Mac; the upload step compares it with the PC
-        if node in pinned:
-            local = pinned[node]
-            if local.is_file() and local.stat().st_size == entries[node]:
-                target = local
-            else:
-                missing.append(node)
-        set_link(node, target)
+        with skipping(node):
+            # The link test first: isfile() on a link would ask the storage computer.
+            if not os.path.islink(own) and os.path.isfile(own):
+                continue  # made on this Mac; the upload step compares it with the PC
+            if node in pinned:
+                local = pinned[node]
+                if local.is_file() and local.stat().st_size == entries[node]:
+                    target = local
+                else:
+                    missing.append(node)
+            set_link(node, target, node not in entries)
     if not any(os.path.islink(os.path.join(FARM, d)) for d in ("projects", "projects/video")):
         os.makedirs(os.path.join(FARM, "projects/video"), exist_ok=True)
 
@@ -1453,7 +1621,7 @@ def sync(feed):
                 with open(owned_path, "a") as record:
                     record.write(line + "\n")
                 owned.add(line)
-                os.replace(tmp, p)
+                replace(tmp, p)
             return True
         finally:
             if os.path.exists(tmp):
@@ -1483,8 +1651,9 @@ def sync(feed):
         if resumed and windows_hashes([rel])[rel] != digest(part):
             part.unlink()
             raise OSError("resumed copy differs from the storage computer, starting again")
-        os.chmod(part, 0o444)
-        os.replace(part, p)
+        if not WINDOWS:  # Windows cannot delete a read-only file, so Finish would fail
+            os.chmod(part, 0o444)
+        replace(part, p)
         return True
 
     # Overlap SSH handshakes and transfers without flooding the PC.
@@ -1570,7 +1739,8 @@ def sync(feed):
     current = {str(p) + ".part" for p in pinned.values()}
     for path, _ in list(cached(partial=True)):
         if str(path) not in current:
-            path.unlink()
+            with skipping(path):
+                path.unlink()
 
     # Proxies always go first. Warm audio first, then video.
     warmed = 0
@@ -1595,7 +1765,8 @@ def sync(feed):
             failure(rel, e)
             continue
         failed.pop(key(rel), None)
-        set_link(rel, pinned[rel])
+        with skipping(rel):
+            set_link(rel, pinned[rel])
         warmed += 1
     if warmed:
         log(f"cached {warmed} originals, {len(missing) - warmed + len(unsettled)} remaining")
@@ -1611,7 +1782,9 @@ def sync(feed):
             for item in items:
                 if item.name in ("CacheClip", ".gallery"):
                     continue  # Resolve's own
-                rel = os.path.relpath(item.path, FARM)
+                if junction(item.path):
+                    continue  # never enter or delete one
+                rel = os.path.relpath(item.path, FARM).replace(os.sep, "/")
                 if item.is_symlink():
                     if fold(rel) in keep_links or is_proxy(rel):  # multflow makes no links under Proxy
                         continue
@@ -1621,14 +1794,21 @@ def sync(feed):
                 elif not item.is_file(follow_symlinks=False) or not is_proxy(rel) or rel.endswith(".part"):
                     continue
                 else:
-                    line = owner(rel, item.stat(follow_symlinks=False))
+                    line = owner(rel, os.lstat(item.path) if WINDOWS else item.stat(follow_symlinks=False))
                     if line not in owned:
                         continue
                     if fold(rel) in keep_files:
                         present.add(line)
                         continue
-                os.unlink(item.path)
-                removed += 1
+                try:
+                    os.unlink(item.path)
+                    removed += 1
+                except OSError as e:
+                    if not WINDOWS:
+                        raise
+                    if not item.is_symlink():
+                        present.add(line)  # open in Resolve: still ours, so try again next pass
+                    log(f"could not remove yet {rel}: {e}")
     if present != read_set(owned_path):  # drops the lines of files that are gone or replaced
         save_set(owned_path, present)
     if copied or removed:
@@ -1656,11 +1836,18 @@ def sync(feed):
 
 
 def lock(name, seconds):
-    f = open(os.path.join(os.path.dirname(LOG), name), "w")
+    f = open(os.path.join(os.path.dirname(LOG), name), "a" if WINDOWS else "w")  # "w" would cut a file another holds locked
     end = time.monotonic() + seconds
     while True:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if WINDOWS:
+                f.seek(0)
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    raise BlockingIOError from None
+            else:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return f
         except BlockingIOError:
             if time.monotonic() >= end:
@@ -1717,6 +1904,12 @@ def selftest():
 
 
 if __name__ == "__main__":
+    if WINDOWS:
+        APP.mkdir(parents=True, exist_ok=True)  # the log and the locks live there
+        if sys.stdout is None or sys.stderr is None:  # pythonw has neither: a crash must still leave a trace
+            sys.stdout = sys.stderr = open(LOG, "a", encoding="utf-8", errors="replace", buffering=1)
+        if not sys.flags.utf8_mode:  # state files would be written in the old Windows code page
+            sys.exit("Start multflow with python -X utf8, as multflow.cmd does. Nothing was changed.")
     selftest()
     if sys.argv[1:] == ["--selftest"]:
         print("ok"); sys.exit()
@@ -1735,7 +1928,7 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--status-json"]:
         print(json.dumps(overview()))
         sys.exit()
-    if os.path.islink(FARM):
+    if os.path.islink(FARM) or junction(FARM):
         sys.exit("ResolveLocal is a link, not a folder. Nothing was changed.")
     os.makedirs(FARM, exist_ok=True)
     if len(sys.argv) == 1:
@@ -1752,6 +1945,8 @@ if __name__ == "__main__":
             try:
                 manage(*sys.argv[1:])
             except (OSError, ValueError, subprocess.SubprocessError) as e:
-                sys.exit(str(e) if isinstance(e, ValueError) else "Could not complete the operation. Check the PC and your Mac cache.")
+                cache = "local" if WINDOWS else "Mac"
+                sys.exit(str(e) if isinstance(e, ValueError) else
+                         f"Could not complete the operation. Check the PC and your {cache} cache.")
         else:
             sys.exit("Invalid arguments")
