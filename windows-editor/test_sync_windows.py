@@ -228,7 +228,9 @@ class WindowsSyncTest(unittest.TestCase):
             self.files(w)
             copy = self.cache(w)
             self.assertEqual(copy.read_bytes(), b"original" * 1000)
-            self.assertTrue(os.access(copy, os.W_OK))
+            self.assertFalse(os.access(copy, os.W_OK))
+            with self.assertRaises(PermissionError):
+                (w.farm / CLIP).write_bytes(b"changed")
             self.linked(w, CLIP, copy)
             new = SHOOT + "/mine.MP4"
             w.put(new, b"made here", w.farm)
@@ -240,13 +242,35 @@ class WindowsSyncTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "^Connect media first"):
                 sync.manage("--finish", SHOOT)
             (w.media / "kept").rename(w.media / ".manifest.tsv")
+            part = copy.with_name("other.MP4.part")
+            part.write_bytes(b"unfinished")
+            part.chmod(stat.S_IREAD)
             sync.manage("--finish", SHOOT)
+            self.assertFalse(part.exists())
             self.assertFalse(copy.exists())
             self.linked(w, CLIP)
             self.linked(w, new)
             self.assertEqual((w.farm / new).read_bytes(), b"made here")
             self.assertEqual((w.media / CLIP).read_bytes(), b"original" * 1000)
             self.assertNotIn(SHOOT, sync.read_set(sync.PINS))
+
+    def test_read_only_cache_replacement_and_cleanup(self):
+        with world() as w:
+            self.files(w)
+            copy = self.cache(w)
+            copy.chmod(stat.S_IWRITE)
+            w.sync()
+            self.assertFalse(os.access(copy, os.W_OK))
+            copy.chmod(stat.S_IWRITE)
+            copy.write_bytes(b"short")
+            copy.chmod(stat.S_IREAD)
+            stale = copy.with_name("old.MP4.part")
+            stale.write_bytes(b"old")
+            stale.chmod(stat.S_IREAD)
+            w.sync()
+            self.assertFalse(stale.exists())
+            self.assertEqual(copy.read_bytes(), (w.media / CLIP).read_bytes())
+            self.assertFalse(os.access(copy, os.W_OK))
 
     def test_resumed_original(self):
         with world() as w:
@@ -286,6 +310,98 @@ class WindowsSyncTest(unittest.TestCase):
                 self.assertEqual(is_folder_link(w.farm / "thing"), folder)
                 self.assertTrue(sync.same_target(w.farm / "thing", gone))
             self.assertEqual([p.name for p in w.farm.iterdir() if p.name.startswith("tmp")], [])
+
+    def test_held_folder_link_blocks_descendants(self):
+        with world() as w:
+            outside = w.app / "outside"
+            outside.mkdir()
+            link = w.farm / "audio"
+            os.symlink(outside, link, target_is_directory=True)
+            w.put(SONG, b"music")
+            w.put("audio/Proxy/x.mov", b"proxy")
+            w.put(PROXY, b"ok")
+            unlink = os.unlink
+
+            def held(path, *args, **kwargs):
+                if Path(path) == link:
+                    raise PermissionError("held")
+                return unlink(path, *args, **kwargs)
+
+            with patch.object(os, "unlink", held):
+                w.sync()
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertEqual((w.farm / PROXY).read_bytes(), b"ok")
+            self.assertIn("skipped audio", w.log())
+
+    def test_mandatory_folder_junctions(self):
+        for rel in ("projects", "projects/video"):
+            with self.subTest(rel=rel), world() as w:
+                outside = w.app / "outside"
+                outside.mkdir()
+                link = w.farm / rel
+                link.parent.mkdir(exist_ok=True)
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+                w.put(PROXY, b"p")
+                w.sync()
+                self.assertTrue(sync.junction(link))
+                self.assertEqual(list(outside.iterdir()), [])
+
+    def test_cache_junctions(self):
+        with world() as w:
+            outside = w.app / "outside"
+            part = w.put("old.MP4.part", b"keep", outside)
+            link = sync.CACHE / "123" / "nested"
+            link.parent.mkdir(parents=True)
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+            w.sync()
+            self.assertEqual(part.read_bytes(), b"keep")
+            root = w.app / "root"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(root), str(outside)], check=True, capture_output=True)
+            with patch.object(sync, "CACHE", root), self.assertRaisesRegex(ValueError, "cache link"):
+                list(sync.cached(partial=True))
+
+    def test_upload_scan_skips_inaccessible_paths(self):
+        with world() as w:
+            denied = w.put("closed/a.MP4", b"a", w.farm).parent
+            bad = w.put("bad.MP4", b"b", w.farm)
+            w.put(CLIP, b"ok", w.farm)
+            scan, info = os.scandir, os.lstat
+
+            def scandir(path):
+                if Path(path) == denied:
+                    raise PermissionError("cannot scan")
+                return scan(path)
+
+            def lstat(path, *args, **kwargs):
+                if Path(path) == bad:
+                    raise PermissionError("cannot stat")
+                return info(path, *args, **kwargs)
+
+            with patch.object(os, "scandir", scandir), patch.object(os, "lstat", lstat):
+                self.assertEqual(sync.to_upload({}, {}), [(2, CLIP)])
+                w.sync()
+            self.assertIn("cannot scan", w.log())
+            self.assertIn("cannot stat", w.log())
+            self.assertEqual((w.media / CLIP).read_bytes(), b"ok")
+
+    def test_entire_manifest_filtered(self):
+        with world() as w:
+            self.files(w)
+            w.sync()
+            owned = sync.read_set(w.app / "proxies.txt")
+            for rel in (CLIP, PROXY, SONG):
+                (w.media / rel).unlink()
+            with self.assertRaisesRegex(ValueError, "empty manifest"):
+                w.sync()
+            part = w.put("123/old.MP4.part", b"keep", sync.CACHE)
+            w.put("new.MP4", b"upload", w.farm)
+            w.sync(extra=["bad?.MP4\t1\t1"])
+            self.assertEqual((w.media / "new.MP4").read_bytes(), b"upload")
+            self.assertTrue(part.exists())
+            self.assertTrue(is_folder_link(w.farm / "audio"))
+            self.assertEqual((w.farm / PROXY).read_bytes(), b"proxy one")
+            self.assertEqual(sync.read_set(w.app / "proxies.txt"), owned)
 
     def test_junctions_are_left_alone(self):
         with world() as w:

@@ -92,19 +92,37 @@ if ($long.LongPathsEnabled -ne 1) {
 
 # 5. All checks passed: replace the script and the task.
 $old = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-if ($old.State -eq "Running") {
-  Stop-ScheduledTask -TaskName $task
-  for ($i = 0; (Get-ScheduledTask -TaskName $task).State -eq "Running"; $i++) {
-    if ($i -ge 30) { Stop-Install "The running '$task' task did not stop. Nothing was changed. Try again shortly." }
-    Start-Sleep -Seconds 1
-  }
-}
+$stage = Join-Path $dir ([IO.Path]::GetRandomFileName())
+New-Item -ItemType Directory -Path $stage | Out-Null
+$script = Join-Path $dir "resolve-proxy-sync.py"
+$changed = @()
+$registered = $false
+$stopped = $false
 try {
-  $script = Join-Path $dir "resolve-proxy-sync.py"
-  Copy-Item -LiteralPath (Join-Path $repo "mac\resolve-proxy-sync.py") -Destination $script -Force
-  # cmd reads the OEM code page, and %~dp0 keeps the user name out of the script path
-  Set-Content -LiteralPath (Join-Path $dir "multflow.cmd") -Encoding Oem -Value @(
-    "@echo off", "`"$($python.Replace('%', '%%'))`" -I -X utf8 `"%~dp0resolve-proxy-sync.py`" %*")
+  Copy-Item -LiteralPath (Join-Path $repo "mac\resolve-proxy-sync.py") -Destination $stage
+  # Keep both paths out of cmd's code page. Windows PowerShell needs the UTF-8 BOM.
+  [IO.File]::WriteAllText((Join-Path $stage "multflow.ps1"),
+    ("& '" + $python.Replace("'", "''") + "' -I -X utf8 (Join-Path `$PSScriptRoot 'resolve-proxy-sync.py') @args`r`nexit `$LASTEXITCODE"),
+    [Text.Encoding]::UTF8)
+  Set-Content -LiteralPath (Join-Path $stage "multflow.cmd") -Encoding Ascii -Value @(
+    "@echo off", 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0multflow.ps1" %*')
+  if ($old) { $xml = Export-ScheduledTask -TaskName $task }
+  if ($old.State -eq "Running") {
+    Stop-ScheduledTask -TaskName $task
+    for ($i = 0; (Get-ScheduledTask -TaskName $task).State -eq "Running"; $i++) {
+      if ($i -ge 30) { throw "The running '$task' task did not stop. Try again shortly." }
+      Start-Sleep -Seconds 1
+    }
+    $stopped = $true
+  }
+  foreach ($name in "resolve-proxy-sync.py", "multflow.ps1", "multflow.cmd") {
+    $path = Join-Path $dir $name
+    $new = Join-Path $stage $name
+    if (Test-Path -LiteralPath $path) {
+      [IO.File]::Replace($new, $path, (Join-Path $stage "$name.old"))
+    } else { [IO.File]::Move($new, $path) }
+    $changed += $name
+  }
   # interactive, not S4U: only a signed-in session has the share login
   $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
   Register-ScheduledTask -TaskName $task -Force `
@@ -114,11 +132,29 @@ try {
     -Principal (New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited) `
     -Settings (New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
       -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) | Out-Null
+  $registered = $true
   Start-ScheduledTask -TaskName $task
 } catch {
-  if ($old) { Start-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue }
-  Stop-Install "Installing failed: $_"
+  $why = $_
+  try {
+    foreach ($name in $changed) {
+      $backup = Join-Path $stage "$name.old"
+      $path = Join-Path $dir $name
+      if (Test-Path -LiteralPath $backup) { [IO.File]::Replace($backup, $path, (Join-Path $stage $name)) }
+      elseif (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    }
+    if ($registered) {
+      if ($old) { Register-ScheduledTask -TaskName $task -Xml $xml -Force | Out-Null }
+      else { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+    }
+    if ($stopped) { Start-ScheduledTask -TaskName $task }
+  } catch {
+    Stop-Install "Installing failed: $why. Restore failed: $_. Backups kept in $stage."
+  }
+  Remove-Item -LiteralPath $stage -Recurse -Force
+  Stop-Install "Installing failed: $why"
 }
+Remove-Item -LiteralPath $stage -Recurse -Force
 
 # 6. What is left to do by hand.
 Write-Host "`nInstalled. In Resolve, Preferences > System > Media Storage, set Mapped Mount on both computers:"

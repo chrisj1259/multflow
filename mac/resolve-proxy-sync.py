@@ -926,15 +926,36 @@ def discover(entries):
 
 def cached(partial=False):
     # The cache is timestamp / share-relative path. Never follow a symlink.
-    if CACHE.is_symlink():
+    if CACHE.is_symlink() or junction(CACHE):
         raise ValueError("Unexpected cache link")
     for base, dirs, files in os.walk(CACHE):
+        if WINDOWS:
+            dirs[:] = [d for d in dirs if not junction(os.path.join(base, d))]
         for name in files:
             path = Path(base, name)
             stamp, _, rel = path.relative_to(CACHE).as_posix().partition("/")
             if (stamp.isdecimal() and not is_proxy(rel) and name.endswith(".part") == partial
                     and not path.is_symlink() and path.is_file()):
                 yield path, rel
+
+
+@contextlib.contextmanager
+def replacing(path):
+    # Windows refuses to delete or replace a read-only copy.
+    if WINDOWS and path.exists() and path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+        path.chmod(stat.S_IWRITE)
+        try:
+            yield
+        except OSError:
+            path.chmod(stat.S_IREAD)
+            raise
+    else:
+        yield
+
+
+def remove_original(path):
+    with replacing(path):
+        path.unlink()
 
 
 def originals(folder, partial=False):
@@ -1067,7 +1088,7 @@ def change(action, folder, *confirmed):
     files = [f for f in originals(folder) if mine(f[1])]
     # Files made on this Mac go too, once the PC has them, under the PC's spelling of their names.
     seen, own = uploads(), {}
-    for rel, info in local_files():
+    for rel, info in local_files(strict=True):
         if fold(rel).startswith(fold(folder) + "/") and mine(rel):
             last = seen.get(rel, {})
             ok = last.get("status") == "done" and [last["size"], last["mtime"]] == [info.st_size, info.st_mtime_ns]
@@ -1127,12 +1148,12 @@ def change(action, folder, *confirmed):
             link = Path(FARM) / rel
             if path not in own and link.is_symlink() and same_target(link, path):
                 set_link(rel, os.path.join(REMOTE, rel))
-            path.unlink()
+            remove_original(path)
             cleared += seen[path][0]
             if path in own:
                 set_link(own[path][0], os.path.join(REMOTE, rel))
         for path, _ in partials:
-            path.unlink()
+            remove_original(path)
     except (OSError, ValueError) as e:
         settled_path().unlink(missing_ok=True)  # the next pass repairs the links
         raise ValueError(f"Cleanup stopped: {e} Cleared {cleared / 1e9:.2f} GB of local copies before that. "
@@ -1152,23 +1173,25 @@ def junction(path):
         return False
 
 
-def local_files():
+def local_files(strict=False):
     """(relative path, stat) of media that lives in ResolveLocal itself: not links, caches or proxies."""
     folders = [FARM]
     while folders:
-        with os.scandir(folders.pop()) as items:
+        folder = folders.pop()
+        with skipping(folder, strict), os.scandir(folder) as items:
             for item in items:
                 if item.name.startswith(".") or item.name.lower() in ("proxy", "proxymedia", "cacheclip"):
                     continue
-                if junction(item.path):
-                    continue
-                if item.is_dir(follow_symlinks=False):
-                    folders.append(item.path)
-                elif item.is_file(follow_symlinks=False) and item.name.lower().endswith(UPLOAD):
-                    # Windows lists sizes and times that can be old.
-                    info = os.lstat(item.path) if WINDOWS else item.stat(follow_symlinks=False)
-                    if info.st_size:  # some programs create an empty file first
-                        yield os.path.relpath(item.path, FARM).replace(os.sep, "/"), info
+                with skipping(item.path, strict):
+                    if junction(item.path):
+                        continue
+                    if item.is_dir(follow_symlinks=False):
+                        folders.append(item.path)
+                    elif item.is_file(follow_symlinks=False) and item.name.lower().endswith(UPLOAD):
+                        # Windows lists sizes and times that can be old.
+                        info = os.lstat(item.path) if WINDOWS else item.stat(follow_symlinks=False)
+                        if info.st_size:  # some programs create an empty file first
+                            yield os.path.relpath(item.path, FARM).replace(os.sep, "/"), info
 
 
 def fold(rel):
@@ -1448,12 +1471,12 @@ def set_link(node, target, folder=False):
 
 
 @contextlib.contextmanager
-def skipping(what):
+def skipping(what, strict=False):
     """On Windows one path that is too long or in use must not end the whole pass."""
     try:
         yield
     except OSError as e:
-        if not WINDOWS or getattr(e, "winerror", None) == 1314:  # no right to make links: that is every path
+        if strict or not WINDOWS or getattr(e, "winerror", None) == 1314:  # no right to make links: that is every path
             raise
         log(f"skipped {what}: {e}")
 
@@ -1509,7 +1532,8 @@ def sync(feed):
     manifest = MANIFEST.read_bytes()
     entries, stamps = parse(manifest)
     owned_path = PINS.with_name("proxies.txt")  # proxies multflow put here: path, size, time
-    if not entries and (read_set(PINS.with_name("projects.txt")) or read_set(owned_path)):
+    filtered = WINDOWS and not entries and bool(UNHELD)
+    if not entries and not filtered and (read_set(PINS.with_name("projects.txt")) or read_set(owned_path)):
         raise ValueError("empty manifest")
     pins = tuple(x.rstrip("/") + "/" for x in discover(entries) if x) + KEEP
     pinned = {rel: CACHE / stamp / rel for rel, stamp in stamps.items()
@@ -1534,15 +1558,27 @@ def sync(feed):
     if junctions:  # the person's own junction: nothing is written through it
         entries = {r: n for r, n in entries.items() if not r.startswith(tuple(junctions))}
     if WINDOWS:
-        existing |= {"projects", "projects/video"}  # copies made in Explorer go there, so never a link
+        for node in ("projects", "projects/video"):
+            if junction(os.path.join(FARM, node)):
+                junctions.add(node + "/")
+                break
+            existing.add(node)  # copies made in Explorer go there, so never a link
     real_dirs, links = plan(entries, pinned, existing)
 
-    for d in sorted(real_dirs):
+    blocked = tuple(fold(d) for d in junctions)
+    for d in sorted(real_dirs, key=fold if WINDOWS else None):
+        if blocked and (fold(d) + "/").startswith(blocked):
+            continue
         p = os.path.join(FARM, d)
         with skipping(d):
             if os.path.islink(p):
                 os.unlink(p)
             os.makedirs(p, exist_ok=True)
+            continue
+        blocked += (fold(d) + "/",)  # a folder link may still lead into the share
+    if blocked:
+        entries = {r: n for r, n in entries.items() if not fold(r).startswith(blocked)}
+        links = {r for r in links if not (fold(r) + "/").startswith(blocked)}
     missing = []
     for node in links:
         target = os.path.join(REMOTE, node)
@@ -1553,12 +1589,23 @@ def sync(feed):
                 continue  # made on this Mac; the upload step compares it with the PC
             if node in pinned:
                 local = pinned[node]
+                if WINDOWS:
+                    # Direct downloads must avoid the same links as the cache walk.
+                    parent = CACHE
+                    for name in local.relative_to(CACHE).parts:
+                        if parent.is_symlink() or junction(parent):
+                            raise OSError("Unexpected cache link")
+                        parent /= name
+                    if local.is_symlink() or local.with_name(local.name + ".part").is_symlink():
+                        raise OSError("Unexpected cache link")
                 if local.is_file() and local.stat().st_size == entries[node]:
+                    if WINDOWS and not local.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+                        local.chmod(stat.S_IREAD)  # copies from earlier versions
                     target = local
                 else:
                     missing.append(node)
             set_link(node, target, node not in entries)
-    if not any(os.path.islink(os.path.join(FARM, d)) for d in ("projects", "projects/video")):
+    if not WINDOWS and not any(os.path.islink(os.path.join(FARM, d)) for d in ("projects", "projects/video")):
         os.makedirs(os.path.join(FARM, "projects/video"), exist_ok=True)
 
     # Only a file recorded here may be replaced or deleted under Proxy.
@@ -1632,7 +1679,9 @@ def sync(feed):
         p, size = pinned[rel], entries[rel]
         part = p.with_name(p.name + ".part")
         if part.exists() and part.stat().st_size > size:
-            part.unlink()
+            remove_original(part)
+        elif WINDOWS and part.exists() and part.stat().st_size < size:
+            part.chmod(stat.S_IWRITE)
         resumed = False
 
         def send(opts):
@@ -1646,14 +1695,14 @@ def sync(feed):
         else:
             resumed = True
         if part.stat().st_size != size:
-            part.unlink()
+            remove_original(part)
             raise OSError("size differs from manifest")
         if resumed and windows_hashes([rel])[rel] != digest(part):
-            part.unlink()
+            remove_original(part)
             raise OSError("resumed copy differs from the storage computer, starting again")
-        if not WINDOWS:  # Windows cannot delete a read-only file, so Finish would fail
-            os.chmod(part, 0o444)
-        replace(part, p)
+        os.chmod(part, 0o444)
+        with replacing(p):
+            replace(part, p)
         return True
 
     # Overlap SSH handshakes and transfers without flooding the PC.
@@ -1738,9 +1787,9 @@ def sync(feed):
     # A partial whose source changed or left the project is useless.
     current = {str(p) + ".part" for p in pinned.values()}
     for path, _ in list(cached(partial=True)):
-        if str(path) not in current:
+        if not filtered and str(path) not in current:
             with skipping(path):
-                path.unlink()
+                remove_original(path)
 
     # Proxies always go first. Warm audio first, then video.
     warmed = 0
@@ -1776,15 +1825,18 @@ def sync(feed):
     # A folder made here may be spelled in another case or accent form than on the PC.
     keep_links, keep_files = {fold(r) for r in links}, {fold(r) for r in entries}
     removed, present = 0, set()  # present: our proxies that are still here
-    folders = [FARM]
+    folders = [] if filtered else [FARM]
     while folders:
-        with os.scandir(folders.pop()) as items:
+        folder = folders.pop()
+        with skipping(folder), os.scandir(folder) as items:
             for item in items:
                 if item.name in ("CacheClip", ".gallery"):
                     continue  # Resolve's own
                 if junction(item.path):
                     continue  # never enter or delete one
                 rel = os.path.relpath(item.path, FARM).replace(os.sep, "/")
+                if blocked and (fold(rel) + "/").startswith(blocked):
+                    continue
                 if item.is_symlink():
                     if fold(rel) in keep_links or is_proxy(rel):  # multflow makes no links under Proxy
                         continue
@@ -1809,7 +1861,9 @@ def sync(feed):
                     if not item.is_symlink():
                         present.add(line)  # open in Resolve: still ours, so try again next pass
                     log(f"could not remove yet {rel}: {e}")
-    if present != read_set(owned_path):  # drops the lines of files that are gone or replaced
+            continue
+        present |= owned  # a skipped folder may still contain our proxies
+    if not filtered and present != read_set(owned_path):  # drops the lines of files that are gone or replaced
         save_set(owned_path, present)
     if copied or removed:
         log(f"synced: {copied} proxies copied, {removed} stale entries removed")

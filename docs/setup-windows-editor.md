@@ -145,7 +145,7 @@ Keep the same folder path and share name. multflow pauses because the media fold
 
 ## Uninstall
 
-1. Run `--status` and wait until no files are left to upload.
+1. Quit Resolve. Check `--status` for pending uploads. A zero count can miss recent, failed, unreadable or unsupported files.
 2. Remove the task:
 
    ```powershell
@@ -153,7 +153,7 @@ Keep the same folder path and share name. multflow pauses because the media fold
    Unregister-ScheduledTask -TaskName "multflow sync" -Confirm:$false
    ```
 
-3. Delete `%LOCALAPPDATA%\multflow`, and `ResolveLocal` with `cmd /c rmdir /s "$env:USERPROFILE\ResolveLocal"`. Do not use `Remove-Item -Recurse` in Windows PowerShell: it can follow folder links into the share and delete footage.
+3. **Keep `ResolveLocal` and the cache in `%LOCALAPPDATA%\multflow` by default.** Before deleting anything, compare the local files with the storage computer, back up anything missing or different, and verify the backup. Never use a recursive delete that can follow folder links into the share, including `Remove-Item -Recurse` in Windows PowerShell.
 4. Remove the saved login with `cmdkey /delete:<address>`, and take the Mapped Mount rows out of Resolve.
 
 ## Troubleshooting
