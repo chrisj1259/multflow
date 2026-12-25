@@ -83,4 +83,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File pc\test-ingest.ps1
 
 ---
 
-Works with DaVinci Resolve. Not affiliated with or endorsed by Blackmagic Design.
+[MIT license](LICENSE). Works with DaVinci Resolve. Not affiliated with or endorsed by Blackmagic Design.
