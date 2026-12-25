@@ -64,6 +64,8 @@ namespace Multflow
         public Func<bool> Watching = () => false;                 // is the Projects window on screen
         public Action Connected = delegate { };                   // the Connection page saved
 
+        /// The storage computer has not sent its first file list yet.
+        public bool Waiting;
         public void Raise() { if (Changed != null) Changed(); }
 
         public List<string> Problems()
@@ -619,6 +621,8 @@ namespace Multflow
             Script.Folders((found, error, raw) =>
             {
                 checking = false;
+                state.Waiting = found != null && found.ready == false;
+                state.Raise();
                 if (error != null) Paths.Write("folders: " + error);
                 if (found != null && found.ready == false)
                 {
@@ -678,14 +682,34 @@ namespace Multflow
                 window.Close();
                 if (shown && !closed) return;
             }
-            application.Shutdown();
+            ShutdownWhenSaved();
+        }
+
+        bool leaving;
+
+        /// A settings save still running gets 10 s, like the Mac.
+        void ShutdownWhenSaved()
+        {
+            if (leaving) return;
+            leaving = true;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var wait = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+            wait.Tick += delegate
+            {
+                if (SettingsWindow.Pending > 0 && clock.Elapsed.TotalSeconds < 10) return;
+                wait.Stop();
+                application.Shutdown();
+            };
+            wait.Start();
         }
 
         /// --quit: the installer's request. Nothing is asked, but a copy or a project is never cut off.
         public void Leave()
         {
             if (state.Busy) return;
-            application.Shutdown();  // closes every window; their refusals no longer count
+            // Closing Settings saves a half-typed field. Shutdown closes the rest; their refusals no longer count.
+            foreach (var window in application.Windows.OfType<SettingsWindow>().ToList()) window.Close();
+            ShutdownWhenSaved();
         }
 
         public void Dispose()

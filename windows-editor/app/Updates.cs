@@ -464,7 +464,9 @@ namespace Multflow
         }
 
         // yes == null: a single OK button.
-        static bool Ask(string title, string text, string yes)
+        static bool Ask(string title, string text, string yes) { return Prompt(title, text, yes).ShowDialog() == true; }
+
+        internal static Window Prompt(string title, string text, string yes)
         {
             var window = new Window();
             Theme.Dialog(window, "multflow", 380, 0);
@@ -487,7 +489,7 @@ namespace Multflow
             stack.Children.Add(row);
             ((Grid)window.Content).Children.Add(stack);
             window.Loaded += delegate { window.Activate(); };
-            return window.ShowDialog() == true;
+            return window;
         }
     }
 }

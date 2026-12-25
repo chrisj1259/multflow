@@ -67,7 +67,7 @@ namespace Multflow
             var row = new DockPanel { Margin = new Thickness(16, 13, 16, 11) };
             var name = new StackPanel { Orientation = Orientation.Horizontal };
             name.Children.Add(Theme.Mark(15));
-            name.Children.Add(Margined(Theme.Label("multflow", 13, null, FontWeights.SemiBold), 9, 0, 0, 0));
+            name.Children.Add(Margined(Theme.Label("multflow", 13, null, FontWeights.SemiBold), 9, 0, 0, 1));  // Segoe sits low
             DockPanel.SetDock(name, Dock.Left);
             row.Children.Add(name);
             var state = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
@@ -232,6 +232,7 @@ namespace Multflow
                 row.Children.Add(status);
                 var name = Theme.Label(project.name, 13, null, FontWeights.Medium);
                 name.ToolTip = project.name;
+                name.Margin = new Thickness(0, 0, 0, 1);  // level with the smaller value beside it
                 row.Children.Add(name);
                 var item = Theme.Stack(row);
                 item.Margin = new Thickness(0, 7, 0, 7);
@@ -287,7 +288,9 @@ namespace Multflow
         static Button Item(Glyph glyph, string title, Action click)
         {
             var row = new StackPanel { Orientation = Orientation.Horizontal };
-            row.Children.Add(Theme.Icon(glyph, 16));
+            var icon = Theme.Icon(glyph, 16);
+            if (title.Length > 0) icon.RenderTransform = new TranslateTransform(0, 1);  // stays put while the label is lifted
+            row.Children.Add(icon);
             if (title.Length > 0) row.Children.Add(Margined(Theme.Label(title), 7, 0, 0, 0));
             var button = new Button { Content = row, Style = Theme.Style("plain") };
             if (title.Length > 0) AutomationProperties.SetName(button, title);

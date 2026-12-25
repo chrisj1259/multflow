@@ -1,5 +1,7 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <!-- Segoe's line box is bottom heavy: controls draw their content 1 px higher. -->
+  <TranslateTransform x:Key="lift" Y="-1"/>
   <SolidColorBrush x:Key="ground" Color="#0B0B0C"/>
   <SolidColorBrush x:Key="surfaceBrush" Color="#151517"/>
   <SolidColorBrush x:Key="raised" Color="#1F1F22"/>
@@ -27,9 +29,10 @@
       <Grid x:Name="all">
         <Border Background="{TemplateBinding Background}" CornerRadius="8"/>
         <Border x:Name="wash" Background="{TemplateBinding Tag}" CornerRadius="8" Opacity="0"/>
-        <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center" RecognizesAccessKey="False"/>
+        <ContentPresenter x:Name="content" RenderTransform="{StaticResource lift}" Margin="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center" RecognizesAccessKey="False"/>
       </Grid>
       <ControlTemplate.Triggers>
+        <Trigger Property="Width" Value="32"><Setter TargetName="content" Property="RenderTransform" Value="{x:Null}"/></Trigger>  <!-- icon only -->
         <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="wash" Property="Opacity" Value="1"/></Trigger>
         <Trigger Property="IsPressed" Value="True"><Setter TargetName="all" Property="Opacity" Value="0.75"/></Trigger>
         <Trigger Property="IsEnabled" Value="False"><Setter TargetName="all" Property="Opacity" Value="0.4"/></Trigger>
@@ -76,7 +79,7 @@
           <Border x:Name="track" CornerRadius="11" Background="#33333A"/>
           <Ellipse x:Name="knob" Width="18" Height="18" Margin="2,0" Fill="{StaticResource quiet}" HorizontalAlignment="Left"/>
         </Grid>
-        <ContentPresenter VerticalAlignment="Center"/>
+        <ContentPresenter RenderTransform="{StaticResource lift}" VerticalAlignment="Center"/>
       </DockPanel>
       <ControlTemplate.Triggers>
         <Trigger Property="IsChecked" Value="True">
@@ -98,12 +101,13 @@
         <Border x:Name="box" Width="16" Height="16" CornerRadius="4" Background="{StaticResource raised}" BorderBrush="#44444B" BorderThickness="1" VerticalAlignment="Center">
           <Path x:Name="tick" Data="M3,7.5 L6,10.5 L11,4.5" Stroke="{StaticResource ground}" StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Visibility="Collapsed"/>
         </Border>
-        <ContentPresenter Margin="8,0,0,0" VerticalAlignment="Center"/>
+        <ContentPresenter RenderTransform="{StaticResource lift}" Margin="8,0,0,0" VerticalAlignment="Center"/>
       </StackPanel>
       <ControlTemplate.Triggers>
         <Trigger Property="IsChecked" Value="True">
           <Setter TargetName="box" Property="Background" Value="{StaticResource text}"/>
-          <Setter TargetName="box" Property="BorderBrush" Value="{StaticResource text}"/>
+          <Setter TargetName="box" Property="BorderThickness" Value="0"/>
+          <Setter TargetName="box" Property="Padding" Value="1"/>
           <Setter TargetName="tick" Property="Visibility" Value="Visible"/>
         </Trigger>
         <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="box" Property="BorderBrush" Value="{StaticResource quiet}"/></Trigger>
@@ -164,7 +168,7 @@
             <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{StaticResource line}"/></Trigger></ControlTemplate.Triggers>
           </ControlTemplate></ToggleButton.Template>
         </ToggleButton>
-        <ContentPresenter Margin="10,0,28,0" VerticalAlignment="Center" IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}"/>
+        <ContentPresenter RenderTransform="{StaticResource lift}" Margin="10,0,28,0" VerticalAlignment="Center" IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}" ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}"/>
         <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False" PopupAnimation="None">
           <Border Margin="0,4,0,0" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="{TemplateBinding MaxDropDownHeight}" Background="{StaticResource raised}" BorderBrush="{StaticResource line}" BorderThickness="1" CornerRadius="10" Padding="4">
             <ScrollViewer><ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/></ScrollViewer>
@@ -225,7 +229,7 @@
     <Setter Property="Foreground" Value="{StaticResource quiet}"/>
     <Setter Property="FocusVisualStyle" Value="{StaticResource ring}"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-      <Border x:Name="b" CornerRadius="6" Padding="12,0" MinHeight="26" Background="Transparent"><ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/></Border>
+      <Border x:Name="b" CornerRadius="6" Padding="12,0" MinHeight="26" Background="Transparent"><ContentPresenter RenderTransform="{StaticResource lift}" VerticalAlignment="Center" HorizontalAlignment="Center"/></Border>
       <ControlTemplate.Triggers>
         <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{StaticResource text}"/></Trigger>
         <Trigger Property="IsChecked" Value="True">
@@ -233,6 +237,35 @@
           <Setter Property="Foreground" Value="{StaticResource text}"/>
         </Trigger>
       </ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+
+  <!-- A shoot in the Import window: an 18 px box, the whole row clickable. -->
+  <Style x:Key="shoot" TargetType="CheckBox">
+    <Setter Property="Foreground" Value="{StaticResource text}"/>
+    <Setter Property="FocusVisualStyle" Value="{StaticResource ring}"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+      <DockPanel Background="Transparent" x:Name="all">
+        <Border x:Name="box" DockPanel.Dock="Left" Width="18" Height="18" Margin="12,0" CornerRadius="5" BorderBrush="#4A4A52" BorderThickness="1.5" VerticalAlignment="Center">
+          <Path x:Name="tick" Data="M2.5,8 L6,11.5 L12.5,4" Stroke="{StaticResource ground}" StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Visibility="Collapsed"/>
+        </Border>
+        <ContentPresenter VerticalAlignment="Center" Margin="0,0,12,0"/>
+      </DockPanel>
+      <ControlTemplate.Triggers>
+        <Trigger Property="IsChecked" Value="True">
+          <Setter TargetName="box" Property="Background" Value="{StaticResource text}"/>
+          <Setter TargetName="box" Property="BorderThickness" Value="0"/>
+          <Setter TargetName="box" Property="Padding" Value="1.5"/>
+          <Setter TargetName="tick" Property="Visibility" Value="Visible"/>
+        </Trigger>
+        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="all" Property="Opacity" Value="0.4"/></Trigger>
+      </ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter>
+  </Style>
+
+  <Style x:Key="separator" TargetType="Separator">
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Separator">
+      <Border Height="1" Margin="6,4" Background="{StaticResource line}"/>
     </ControlTemplate></Setter.Value></Setter>
   </Style>
 
@@ -254,14 +287,14 @@
     <Setter Property="HasDropShadow" Value="False"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContextMenu">
       <Border Background="{StaticResource surfaceBrush}" BorderBrush="{StaticResource line}" BorderThickness="1" CornerRadius="10" Padding="4" MinWidth="180">
-        <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/>
+        <ScrollViewer VerticalScrollBarVisibility="Auto"><ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle"/></ScrollViewer>
       </Border>
     </ControlTemplate></Setter.Value></Setter>
   </Style>
   <Style TargetType="MenuItem">
     <Setter Property="Foreground" Value="{StaticResource text}"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem">
-      <Border x:Name="row" CornerRadius="6" Padding="10,7" Background="Transparent"><ContentPresenter ContentSource="Header"/></Border>
+      <Border x:Name="row" CornerRadius="6" Padding="10,7" Background="Transparent"><ContentPresenter RenderTransform="{StaticResource lift}" ContentSource="Header"/></Border>
       <ControlTemplate.Triggers>
         <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="row" Property="Background" Value="{StaticResource line}"/></Trigger>
         <Trigger Property="IsEnabled" Value="False"><Setter TargetName="row" Property="Opacity" Value="0.4"/></Trigger>

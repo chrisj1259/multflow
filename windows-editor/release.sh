@@ -16,13 +16,14 @@ modulus="$(openssl rsa -in "$key" -noout -modulus | cut -d= -f2 | xxd -r -p | ba
 grep -qF "$modulus" windows-editor/app/Updates.cs || { print -u2 'Updates.cs holds another public key.'; exit 1 }
 mkdir -p "$out"
 build="multflow-build-$$"
-remote="AppData/Local/Temp/$build"
-ssh "$pc" "mkdir %LOCALAPPDATA%\\Temp\\$build" < /dev/null
-trap 'ssh "$pc" "rmdir /s /q %LOCALAPPDATA%\\Temp\\$build" < /dev/null' EXIT
+# Relative to the home folder, where ssh and scp start: a user name with a space would split a full path.
+remote="AppData\\Local\\Temp\\$build"
+ssh "$pc" "mkdir $remote" < /dev/null
+trap 'ssh "$pc" "rmdir /s /q $remote" < /dev/null' EXIT
 COPYFILE_DISABLE=1 tar cf - mac/resolve-proxy-sync.py mac/card-import.py windows-editor LICENSE |
-    ssh "$pc" "tar xf - -C %LOCALAPPDATA%\\Temp\\$build"
-ssh "$pc" "cd /d %LOCALAPPDATA%\\Temp\\$build && powershell -NoProfile -ExecutionPolicy Bypass -File windows-editor\\installer\\build.ps1 -Version $version -Out out" < /dev/null
-scp -q "$pc:$remote/out/multflow-setup.exe" "$out/"
+    ssh "$pc" "tar xf - -C $remote"
+ssh "$pc" "cd $remote && powershell -NoProfile -ExecutionPolicy Bypass -File windows-editor\\installer\\build.ps1 -Version $version -Out out" < /dev/null
+scp -q "${pc}:AppData/Local/Temp/$build/out/multflow-setup.exe" "$out/"
 manifest="{\"version\":\"$version\",\"sha256\":\"$(shasum -a 256 "$out/multflow-setup.exe" | cut -d' ' -f1)\"}"
 signature="$(print -rn -- "$manifest" | openssl dgst -sha256 -sign "$key" | base64 | tr -d '\n')"
 print -r -- "{\"manifest\":\"$(print -rn -- "$manifest" | base64 | tr -d '\n')\",\"signature\":\"$signature\"}" > "$out/multflow-windows-update.json"

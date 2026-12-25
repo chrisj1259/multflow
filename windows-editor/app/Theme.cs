@@ -248,6 +248,23 @@ namespace Multflow
             return panel;
         }
 
+        /// The small wheel of work in progress.
+        public static FrameworkElement Spinner(double size = 16)
+        {
+            var turn = new RotateTransform(0, size / 2, size / 2);
+            var arc = new Path
+            {
+                Data = System.Windows.Media.Geometry.Parse("M8,1.5 A6.5,6.5 0 1 1 1.5,8"), Stroke = Quiet, StrokeThickness = 2,
+                StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, Width = 16, Height = 16
+            };
+            var view = new Viewbox { Width = size, Height = size, Child = arc, RenderTransform = turn, VerticalAlignment = VerticalAlignment.Center };
+            turn.BeginAnimation(RotateTransform.AngleProperty, new System.Windows.Media.Animation.DoubleAnimation(0, 360, TimeSpan.FromSeconds(0.9))
+            {
+                RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever
+            });
+            return view;
+        }
+
         // ---- Windows: always black, title bar too
 
         [DllImport("dwmapi.dll")]

@@ -128,6 +128,29 @@ namespace Multflow
             return new AppState { Configured = true, Data = SampleData(cards), Overview = SampleOverview(true) };
         }
 
+        static void SettingsScreens(AppState s)
+        {
+            s.Data.others.Add(new OtherVolume { path = "F:\\", name = "Field recorder", id = "sample:recorder" });
+            foreach (var pane in new[] { "general", "organization", "cameras", "storage" })
+                Render("settings-" + pane, SettingsWindow.Sample(s, pane));
+            foreach (var kind in new[] { "empty", "saved", "testing", "failed", "connected", "locked", "stranger" })
+            {
+                var page = ConnectionPage.Sample(s, kind);
+                var window = SettingsWindow.Sample(s, "connection", page);
+                var content = (FrameworkElement)window.Content;
+                window.Content = null;
+                if (kind == "failed" || kind == "testing" || kind == "connected")
+                {
+                    Render("connection-" + kind, content);  // lays out, then the end of the page is drawn too
+                    page.ScrollToEnd();
+                    Render("connection-" + kind + "-end", content);
+                }
+                else Render("connection-" + kind, content);
+            }
+            Render("update-ready", Updates.Prompt("multflow 1.0.1 is ready", "multflow restarts to finish the update.", "Install"));
+            Render("folder-check", new FolderCheckWindow(s, FolderCheckWindow.Sample()));
+        }
+
         static void All()
         {
             var camera = MakeCard("a6400", "mirrorless", 20, 500000000);
@@ -180,9 +203,81 @@ namespace Multflow
 
             s = State(camera);
             s.Overview = SampleOverview();
-            Render("projects", new ProjectsWindow(s));
-            Render("import", new ImportWindow(s, camera));
-            Render("settings", new SettingsWindow(s, null));
+            ProjectsAndImport();
+            SettingsScreens(s);
+        }
+
+        // ---- Projects and Import
+
+        static void Shot(string name, AppState state, Action<ProjectsWindow> set = null)
+        {
+            var window = new ProjectsWindow(state);
+            if (set != null) set(window);
+            Render(name, window);
+        }
+
+        static void ImportShot(string name, Card card, Action<ImportWindow> set, AppState state = null)
+        {
+            var window = new ImportWindow(state ?? State(card), card);
+            if (set != null) set(window);
+            Render(name, window);
+        }
+
+        static void ProjectsAndImport()
+        {
+            var camera = MakeCard("a6400", "mirrorless", 20, 500000000);
+            var s = State(camera);
+            s.Overview = SampleOverview();
+            Shot("projects", s);
+            Shot("projects-storage", s, w => w.ShowTab(true));
+            Shot("projects-search", s, w => w.SetSearch("harbor"));
+            Shot("projects-no-match", s, w => w.SetSearch("zzz"));
+            Shot("projects-loading", new AppState());
+            var bad = State(camera);
+            bad.Overview = SampleOverview(false, false);
+            bad.Overview.waiting = 3;
+            bad.Overview.problems.Add("Not enough space on this PC.");
+            bad.Copying = new Copying { Path = camera.path, Name = camera.name };
+            Shot("projects-offline", bad);
+            Action<string, ProjectFlow> flow = (name, f) => { s.Flow = f; Shot("projects-" + name, s); s.Flow = null; };
+            flow("busy", new ProjectFlow { Name = "Coast drive", State = ProjectFlow.Stage.Busy, Text = "Checking every file against the storage computer. This can take a few minutes." });
+            flow("confirm", new ProjectFlow { Name = "Coast drive", State = ProjectFlow.Stage.Confirm, Files = 156, Bytes = 42100000000 });
+            flow("done", new ProjectFlow { State = ProjectFlow.Stage.Done, Title = "Coast drive is finished", Text = "42.1 GB freed. Choose Cache any time to bring the full-size files back." });
+            flow("failed", new ProjectFlow { State = ProjectFlow.Stage.Failed, Title = "Could not finish Coast drive", Text = "The storage computer is not reachable. Nothing was cleared." });
+            flow("failed-long", new ProjectFlow { State = ProjectFlow.Stage.Failed, Title = "Could not finish Coast drive", Text = string.Concat(Enumerable.Repeat("A file on this PC differs from the storage computer. ", 9)) });
+
+            Func<AppState> market = () =>
+            {
+                var state = State(camera);
+                state.Data.projects.Add("projects/video/2026/Night market");
+                return state;
+            };
+            Render("controls-1x", Controls(), 1);
+            ImportShot("import", camera, w => w.Select("projects/video/2026/Night market"));
+            ImportShot("import-none-chosen", camera, null, market());
+            ImportShot("import-options", camera, w => { w.Select("projects/video/2026/Night market"); w.ShowOptions(); });
+            ImportShot("import-folder-error", camera, w => w.Choose(@"C:\Users\you\Desktop"));
+            ImportShot("import-starting", camera, w => { w.Select("projects/video/2026/Night market"); w.SetStarting(true); });
+            ImportShot("import-failed", camera, w => { w.Select("projects/video/2026/Night market"); w.SetError("Not enough space on this PC: 0.5 GB to copy, plus 30 GB kept free. Nothing was imported."); });
+            var finished = State(camera);
+            finished.Data.finished.Add("projects/video/2026/Lake house");
+            ImportShot("import-finished", camera, w => w.Select("projects/video/2026/Lake house"), finished);
+            var many = MakeCard("Osmo Action 5", "action", 12, 3100000000);
+            many.saved = false;
+            many.other.Add("jpg", 4);
+            many.other.Add("lrf", 12);
+            many.shoots.Clear();
+            for (var i = 0; i < 5; i++)
+            {
+                var shoot = new Shoot { start = 1797000000 - i * 90000, end = 1797003600 - i * 90000, count = 12, bytes = 3100000000, new_count = i == 0 ? 12 : i == 1 ? 5 : 0, new_bytes = i == 0 ? 3100000000L : i == 1 ? 900000000L : 0L };
+                if (i > 0) shoot.projects.Add("Coast drive");
+                many.shoots.Add(shoot);
+            }
+            many.count = 60;
+            many.new_count = 17;
+            ImportShot("import-shoots", many, w => w.Select("projects/video/2026/Night market"));
+            var again = MakeCard("a6400", "mirrorless", 0, 0);
+            ImportShot("import-again", again, null);
         }
 
         /// Every restyled control once, to check the look.
