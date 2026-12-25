@@ -1322,6 +1322,23 @@ def settings(q):
     save_config(changes)
 
 
+IN_USE = "The card is in use. Close any window or program that shows it, then try again."
+
+
+def shell_eject(path):
+    """Explorer's Eject, which needs no administrator rights. It reports nothing, so look whether the card left."""
+    command = ("(New-Object -ComObject Shell.Application).Namespace(17).ParseName('" + path[0] + ":\\')"
+               ".InvokeVerb('Eject'); Start-Sleep 3")  # the shell stops the eject if its caller leaves at once
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    end = time.monotonic() + 10
+    while path in volumes():
+        if time.monotonic() >= end:
+            raise ValueError(IN_USE)
+        time.sleep(0.5)
+
+
 def eject(q):
     """Windows only: the Mac app ejects by itself."""
     if not isinstance(q, dict) or not all(isinstance(q.get(k), str) for k in ("path", "id")):
@@ -1330,6 +1347,7 @@ def eject(q):
     if q["path"] not in volumes() or identify(q["path"]) != q["id"]:
         raise ValueError("That card is no longer connected.")
     remove = "Use Safely Remove Hardware in the taskbar instead."
+    handle = None
     try:
         with open_volume(q["path"][0], 0xC0000000) as handle:
             for attempt in range(10):
@@ -1338,12 +1356,14 @@ def eject(q):
                     break
                 except OSError:
                     if attempt == 9:
-                        raise ValueError("The card is in use. Close any window or program that shows it, then try again.")
+                        raise ValueError(IN_USE)
                     time.sleep(0.3)
             ioctl(handle, 0x90020)  # FSCTL_DISMOUNT_VOLUME
             ioctl(handle, 0x2D4804, b"\0")  # IOCTL_STORAGE_MEDIA_REMOVAL: allow it
             ioctl(handle, 0x2D4808)  # IOCTL_STORAGE_EJECT_MEDIA
     except OSError as e:
+        if getattr(e, "winerror", None) == 5 and not handle:  # opening it takes an administrator on many drives
+            return shell_eject(q["path"])
         raise ValueError(f"Windows could not eject the card ({e.strerror or e}). {remove}")
 
 

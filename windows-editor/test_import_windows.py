@@ -293,6 +293,38 @@ class WindowsImportTest(unittest.TestCase):
                 card.eject({"path": "E:\\", "id": "volume:CARD"})
             self.assertEqual(calls, [])
 
+    def test_eject_without_administrator_rights(self):
+        ran, there, clock = [], ["E:\\"], [0]
+
+        def refused(letter, access=0, error=5):
+            raise OSError(0, "refused", None, error)
+
+        def run(command, **kw):
+            ran.append(command)
+            if gone:
+                there.clear()
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        request = {"path": "E:\\", "id": "volume:CARD"}
+        with patch.object(card, "volumes", lambda: list(there)), patch.object(card, "identify", lambda p: "volume:CARD"), \
+                patch.object(card, "open_volume", refused), patch.object(card.subprocess, "run", run), \
+                patch.object(card.time, "sleep", sleep), patch.object(card.time, "monotonic", lambda: clock[0]):
+            gone = True
+            card.eject(request)
+            self.assertEqual(ran[0][:4], ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"])
+            self.assertIn("ParseName('E:\\').InvokeVerb('Eject')", ran[0][4])
+            gone, there[:] = False, ["E:\\"]
+            with self.assertRaisesRegex(ValueError, "in use"):
+                card.eject(request)
+            self.assertGreaterEqual(clock[0], 10)
+            ran.clear()
+            with patch.object(card, "open_volume", lambda letter, access=0: refused(letter, error=21)), \
+                    self.assertRaisesRegex(ValueError, "could not eject"):
+                card.eject(request)
+            self.assertEqual(ran, [])
+
 
 if __name__ == "__main__":
     unittest.main()
