@@ -25,7 +25,7 @@ A LaunchAgent runs `resolve-proxy-sync.py`, which asks the PC to answer when som
 
 ## On a Windows editing computer
 
-Experimental. The same `resolve-proxy-sync.py` runs from a scheduled task of the signed-in person, not elevated, every 2 minutes. There is no mounted drive: links in `C:\Users\you\ResolveLocal` point at `\\<address>\<share>`, using the share login saved in Windows. They are real symbolic links, so Developer Mode must be on. The storage computer also reads these Windows paths in timeline backups.
+Experimental. The same `resolve-proxy-sync.py` runs from a scheduled task of the signed-in person, not elevated, every 2 minutes. The app runs the same scripts as the Mac app, with its own bundled Python. There is no mounted drive: links in `C:\Users\you\ResolveLocal` point at `\\<address>\<share>`, using the share login saved in Windows. They are real symbolic links, so Developer Mode must be on. The storage computer also reads these Windows paths in timeline backups.
 
 ## What we learned about Resolve 21
 
