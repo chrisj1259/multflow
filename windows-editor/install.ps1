@@ -90,16 +90,39 @@ if ($long.LongPathsEnabled -ne 1) {
   Write-Warning "Long paths are off: files with paths over 260 characters are skipped. See docs\setup-windows-editor.md."
 }
 
-# 5. All checks passed: replace the script and the task.
+# 5. Hold the tray guard throughout the update. Never interrupt its project actions.
+$mutexName = "Global\multflow-tray-" + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$created = $false
+$trayGuard = New-Object System.Threading.Mutex($true, $mutexName, [ref]$created)
+if (-not $created) {
+  $trayGuard.Dispose()
+  Stop-Install "The multflow tray is running. Wait for its project operation to finish, choose Quit, then run the installer again. Nothing was changed."
+}
+
+# Replace the scripts, shortcuts and task.
 $old = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
 $stage = Join-Path $dir ([IO.Path]::GetRandomFileName())
 New-Item -ItemType Directory -Path $stage | Out-Null
 $script = Join-Path $dir "resolve-proxy-sync.py"
 $changed = @()
+$shortcutTemps = @()
 $registered = $false
 $stopped = $false
 try {
   Copy-Item -LiteralPath (Join-Path $repo "mac\resolve-proxy-sync.py") -Destination $stage
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot "tray.ps1") -Destination $stage
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot "tray-launch.py") -Destination $stage
+  Copy-Item -LiteralPath (Join-Path $PSScriptRoot "multflow.ico") -Destination $stage
+  # Both shortcuts launch the same installed runner without opening a console.
+  $shell = New-Object -ComObject WScript.Shell
+  $shortcut = $shell.CreateShortcut((Join-Path $stage "multflow.lnk"))
+  $shortcut.TargetPath = $pythonw
+  $shortcut.Arguments = '"' + (Join-Path $dir "tray-launch.py") + '" "' + $python + '"'
+  $shortcut.WorkingDirectory = $dir
+  $shortcut.Description = "multflow tray"
+  $shortcut.IconLocation = (Join-Path $dir "multflow.ico") + ",0"
+  $shortcut.Save()
+  Copy-Item -LiteralPath (Join-Path $stage "multflow.lnk") -Destination (Join-Path $stage "multflow-startup.lnk")
   # Keep both paths out of cmd's code page. Windows PowerShell needs the UTF-8 BOM.
   [IO.File]::WriteAllText((Join-Path $stage "multflow.ps1"),
     ("& '" + $python.Replace("'", "''") + "' -I -X utf8 (Join-Path `$PSScriptRoot 'resolve-proxy-sync.py') @args`r`nexit `$LASTEXITCODE"),
@@ -115,13 +138,34 @@ try {
     }
     $stopped = $true
   }
-  foreach ($name in "resolve-proxy-sync.py", "multflow.ps1", "multflow.cmd") {
-    $path = Join-Path $dir $name
+  $files = @(
+    @{ Name = "resolve-proxy-sync.py"; Path = (Join-Path $dir "resolve-proxy-sync.py") },
+    @{ Name = "multflow.ps1"; Path = (Join-Path $dir "multflow.ps1") },
+    @{ Name = "multflow.cmd"; Path = (Join-Path $dir "multflow.cmd") },
+    @{ Name = "tray.ps1"; Path = (Join-Path $dir "tray.ps1") },
+    @{ Name = "tray-launch.py"; Path = (Join-Path $dir "tray-launch.py") },
+    @{ Name = "multflow.ico"; Path = (Join-Path $dir "multflow.ico") },
+    @{ Name = "multflow.lnk"; Path = (Join-Path ([Environment]::GetFolderPath("Programs")) "multflow.lnk") },
+    @{ Name = "multflow-startup.lnk"; Path = (Join-Path ([Environment]::GetFolderPath("Startup")) "multflow.lnk") }
+  )
+  foreach ($file in $files) {
+    $name = $file.Name
+    $path = $file.Path
     $new = Join-Path $stage $name
+    $backup = Join-Path $stage "$name.old"
+    if ($name -like "*.lnk") {
+      # Redirected Start menu folders may be on another volume. Replace and
+      # restore each shortcut using files next to its destination.
+      $tempBase = Join-Path (Split-Path $path) (".multflow-" + [Guid]::NewGuid().ToString("N"))
+      $new = "$tempBase.new"
+      $backup = "$tempBase.old"
+      $shortcutTemps += $new, $backup
+      [IO.File]::Copy((Join-Path $stage $name), $new, $false)
+    }
     if (Test-Path -LiteralPath $path) {
-      [IO.File]::Replace($new, $path, (Join-Path $stage "$name.old"))
+      [IO.File]::Replace($new, $path, $backup)
     } else { [IO.File]::Move($new, $path) }
-    $changed += $name
+    $changed += @{ Path = $path; Backup = $backup }
   }
   # interactive, not S4U: only a signed-in session has the share login
   $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -137,10 +181,10 @@ try {
 } catch {
   $why = $_
   try {
-    foreach ($name in $changed) {
-      $backup = Join-Path $stage "$name.old"
-      $path = Join-Path $dir $name
-      if (Test-Path -LiteralPath $backup) { [IO.File]::Replace($backup, $path, (Join-Path $stage $name)) }
+    foreach ($file in $changed) {
+      $backup = $file.Backup
+      $path = $file.Path
+      if (Test-Path -LiteralPath $backup) { [IO.File]::Replace($backup, $path, [NullString]::Value) }
       elseif (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
     }
     if ($registered) {
@@ -149,12 +193,21 @@ try {
     }
     if ($stopped) { Start-ScheduledTask -TaskName $task }
   } catch {
-    Stop-Install "Installing failed: $why. Restore failed: $_. Backups kept in $stage."
+    Stop-Install "Installing failed: $why. Restore failed: $_. Backups kept in $stage and beside the Start menu shortcuts (as .multflow-*.old)."
   }
+  foreach ($temp in $shortcutTemps) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
   Remove-Item -LiteralPath $stage -Recurse -Force
   Stop-Install "Installing failed: $why"
 }
+foreach ($temp in $shortcutTemps) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
 Remove-Item -LiteralPath $stage -Recurse -Force
+$trayGuard.ReleaseMutex()
+$trayGuard.Dispose()
+try {
+  Start-Process -FilePath $pythonw -ArgumentList ('"' + (Join-Path $dir "tray-launch.py") + '" "' + $python + '"') | Out-Null
+} catch {
+  Write-Warning "Installed, but could not start the tray. Open multflow from the Start menu. $_"
+}
 
 # 6. What is left to do by hand.
 Write-Host "`nInstalled. In Resolve, Preferences > System > Media Storage, set Mapped Mount on both computers:"
@@ -163,4 +216,5 @@ foreach ($row in $c.mappings.PSObject.Properties) {
   Write-Host "  This PC:           Location $local   Mapped Mount $($row.Value)"
   Write-Host "  Storage computer:  Location $($row.Value)   Mapped Mount $local"
 }
-Write-Host "`nStatus: & `"$dir\multflow.cmd`" --status"
+Write-Host "`nOpen multflow from the notification area (check the hidden icons arrow)."
+Write-Host "Status: & `"$dir\multflow.cmd`" --status"

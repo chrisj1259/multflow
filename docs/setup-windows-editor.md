@@ -8,8 +8,9 @@ This page replaces section 3 of the [normal setup](setup.md) and tells you what 
 
 - Proxies are real local files. Full-size files are links to the share, or local copies of your active projects.
 - New files you put in `ResolveLocal` upload to the storage computer.
-- There is no menu bar app and no card import. Copy cards with Explorer into `ResolveLocal\projects\video\<project>`, compare the copy with the card, and keep the card until you have a second backup.
-- Status, resume, size and finish are [commands](#commands).
+- The notification area tray panel shows status and project progress, and lets you resume a project or confirm finishing one. It can open the configuration and log.
+- Copy cards with Explorer into `ResolveLocal\projects\video\<project>`, compare the copy with the card, and keep the card until you have a second backup. Edit settings in the configuration file.
+- Status, resume, size and finish are also available as [commands](#commands).
 - Use it in place of the Mac. A Resolve location has one Mapped Mount, so the storage computer points to one editing computer.
 
 ## You need
@@ -87,7 +88,9 @@ If the storage PC's firewall only allows one home address for SMB, allow this PC
    powershell -ExecutionPolicy Bypass -File windows-editor\install.ps1
    ```
 
-   It checks Python, the settings, the SSH login and one link to the share before it changes anything. Then it copies the sync to `%LOCALAPPDATA%\multflow` and adds the task `multflow sync`, which runs at sign-in and every 2 minutes. Run it again to update.
+   It checks Python, the settings, the SSH login and one link to the share before it changes anything. Then it copies the sync and tray to `%LOCALAPPDATA%\multflow`, adds the task `multflow sync` (which runs at sign-in and every 2 minutes), and starts the tray. The tray also starts when you sign in. To update, wait for any project operation to finish, choose **Quit** in the tray, and run the installer again.
+
+Find **multflow** in the notification area at the right of the taskbar. It may be under the hidden icons arrow. Open the panel to see status and project progress, resume a project, or review and confirm finishing it. Save and quit Resolve before finishing a project. Finish verifies the local full-size copies before clearing them. **Quit** closes the tray and leaves the sync task running. To open it again, choose **multflow** from the Start menu.
 
 If the storage computer already has footage, its projects are listed but their full-size files stay links until you use `--resume`. Only projects that appear later are copied by themselves.
 
@@ -146,9 +149,11 @@ Keep the same folder path and share name. multflow pauses because the media fold
 ## Uninstall
 
 1. Quit Resolve. Check `--status` for pending uploads. A zero count can miss recent, failed, unreadable or unsupported files.
-2. Remove the task:
+2. Wait for any tray project operation to finish, then choose **Quit** in the tray. Remove its sign-in and Start menu shortcuts and the sync task:
 
    ```powershell
+   Remove-Item "$([Environment]::GetFolderPath('Startup'))\multflow.lnk" -ErrorAction SilentlyContinue
+   Remove-Item "$([Environment]::GetFolderPath('Programs'))\multflow.lnk" -ErrorAction SilentlyContinue
    Stop-ScheduledTask -TaskName "multflow sync"
    Unregister-ScheduledTask -TaskName "multflow sync" -Confirm:$false
    ```
@@ -158,7 +163,7 @@ Keep the same folder path and share name. multflow pauses because the media fold
 
 ## Troubleshooting
 
-The log is `%LOCALAPPDATA%\multflow\resolve-proxy-sync.log`.
+The sync log is `%LOCALAPPDATA%\multflow\resolve-proxy-sync.log`. If the tray fails to launch, check `%LOCALAPPDATA%\multflow\tray-launch.log` and start it again from the Start menu.
 
 - **The installer says it runs as administrator:** open PowerShell from the Start menu without "Run as administrator".
 - **It could not make a link:** turn on Developer Mode.
