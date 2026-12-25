@@ -63,7 +63,17 @@ namespace Multflow
             if (live) Updates.StatusChanged += status;
             PreviewMouseLeftButtonUp += delegate { Dispatcher.BeginInvoke(new Action(() => { if (stale) Draw(); })); };  // after the Click
             Activated += delegate { Refresh(); };
-            Closing += delegate { Commit(); };
+            Closing += (s, e) =>
+            {
+                Commit();
+                if (discarded) return;
+                if (connection.Saving) { e.Cancel = true; return; }  // a refusal must have somewhere to show
+                if (!connection.Unsaved) return;
+                var answer = AskUnsaved();
+                if (answer == false) { Discard(); return; }
+                e.Cancel = true;
+                if (answer == true) SaveThen(Close);
+            };
             Closed += delegate { closed = true; connection.StopTest(); if (live) Updates.StatusChanged -= status; };
             PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape && !(e.OriginalSource is ComboBoxItem)) { e.Handled = true; Close(); } };
             Draw();
@@ -84,6 +94,53 @@ namespace Multflow
                 settings = new Preferences { card_action = "import" }
             });
             return window;
+        }
+
+        // ---- Unsaved connection
+
+        bool discarded;
+
+        public bool Unsaved { get { return !discarded && connection.Unsaved; } }
+
+        /// From here on closing does not ask.
+        public void Discard() { discarded = true; }
+
+        /// Stays on the Connection page until saved, so a refusal shows there.
+        public void SaveThen(Action done)
+        {
+            Select("connection");
+            Activate();
+            connection.Save(done);
+        }
+
+        internal static Window UnsavedPrompt(Action<bool> picked)
+        {
+            var window = new Window();
+            Theme.Dialog(window, "multflow", 380, 0);
+            var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 18, 0, 0) };
+            var discard = Theme.Button("Discard", "secondary", () => { picked(false); window.Close(); });
+            var cancel = Theme.Button("Cancel", "secondary", window.Close);
+            cancel.IsCancel = true;
+            cancel.Margin = new Thickness(8, 0, 0, 0);
+            var save = Theme.Button("Save", "primary", () => { picked(true); window.Close(); });
+            save.IsDefault = true;
+            save.Margin = new Thickness(8, 0, 0, 0);
+            row.Children.Add(discard);
+            row.Children.Add(cancel);
+            row.Children.Add(save);
+            var body = Theme.Stack(Theme.Label("Save the connection changes?", 16, Theme.Text, FontWeights.SemiBold, true), row);
+            body.Margin = new Thickness(22);
+            ((Grid)window.Content).Children.Add(body);
+            window.Loaded += delegate { window.Activate(); };
+            return window;
+        }
+
+        /// true: save. false: discard. null: stay.
+        public static bool? AskUnsaved()
+        {
+            bool? answer = null;
+            UnsavedPrompt(save => answer = save).ShowDialog();
+            return answer;
         }
 
         // ---- Data

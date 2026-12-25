@@ -239,7 +239,7 @@ namespace Multflow
         /// hold: stdin stays open after the input (--import).
         /// timeout in seconds kills the script: only for calls that change nothing. 0 means never.
         public static Process Run(string script, string[] args, string input, Action<string> line,
-                                  Action<ScriptResult> done, int timeout = 0, bool hold = false)
+                                  Action<ScriptResult> done, int timeout = 0, bool hold = false, ManualResetEvent sent = null)
         {
             var all = new[] { "-I", "-X", "utf8", Path.Combine(Paths.Bin, script) }.Concat(args);
             var start = new ProcessStartInfo(Paths.Python, string.Join(" ", all.Select(Quote)))
@@ -275,6 +275,7 @@ namespace Multflow
                         if (!hold) process.StandardInput.BaseStream.Close();  // held: a "cancel" line may follow
                     }
                     catch (IOException) { }  // the script ended without reading
+                    finally { if (sent != null) sent.Set(); }  // whatever follows on stdin goes after the request
                 }) { IsBackground = true };
                 writer.Start();
                 Timer killer = null;

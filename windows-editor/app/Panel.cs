@@ -255,7 +255,10 @@ namespace Multflow
                     DockPanel.SetDock(more, Dock.Right);
                     row.Children.Add(more);
                 }
-                row.Children.Add(Theme.Label(problems[0], 12));
+                var text = Theme.Label(problems[0], 12, null, null, true);  // two lines: the advice is at the end
+                text.TextTrimming = TextTrimming.CharacterEllipsis;
+                text.MaxHeight = 34;
+                row.Children.Add(text);
                 var button = new Button
                 {
                     Content = row, Style = Theme.Style("plain"), Foreground = Theme.Danger, Padding = new Thickness(0),

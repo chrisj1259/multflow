@@ -184,7 +184,10 @@ namespace Multflow
             Update();
         }
 
-        void Save()
+        public bool Saving { get { return saving; } }
+        public bool Unsaved { get { return state != null && !saving && Changed; } }
+
+        public void Save(Action done = null)
         {
             if (saving) return;
             StopTest();
@@ -203,6 +206,7 @@ namespace Multflow
                 app.Connected();
                 Load();
                 Update();
+                if (done != null) done();
             });
         }
 
@@ -295,7 +299,7 @@ namespace Multflow
             results = new StackPanel();
             page.Children.Add(results);
             scroll = new ScrollViewer { Content = page, Focusable = false, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-            save = Theme.Button("Save", "primary", Save);
+            save = Theme.Button("Save", "primary", () => Save());
             save.Margin = new Thickness(8, 0, 0, 0);
             test = Theme.Button("Test connection", "secondary", () => { if (testing) { StopTest(); Update(); } else Test(); });
             note = Theme.Label("", 13, Theme.Quiet, null, true);

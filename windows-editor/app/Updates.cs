@@ -439,9 +439,10 @@ namespace Multflow
                     File.WriteAllText(Marker, release.Version);
                     Say("Installing multflow " + release.Version + "…");
                     Process process;
-                    using (setup) process = Launch(setup);
+                    process = Launch(setup);
                     // The installer quits this app. Ending while we still run with a failure means it gave up.
-                    Background(() => { process.WaitForExit(); return process.ExitCode; }, (code, failed) =>
+                    // The verified file stays held until Setup is done with it.
+                    Background(() => { using (setup) { process.WaitForExit(); return process.ExitCode; } }, (code, failed) =>
                     {
                         if (code != 0 || failed != null) Failed(new IOException("Setup ended with code " + code.ToString(CultureInfo.InvariantCulture)), manual);
                         else { installing = false; pending = null; }  // not over and over

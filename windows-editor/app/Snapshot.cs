@@ -148,6 +148,10 @@ namespace Multflow
                 else Render("connection-" + kind, content);
             }
             Render("update-ready", Updates.Prompt("multflow 1.0.1 is ready", "multflow restarts to finish the update.", "Install"));
+            Render("unsaved", SettingsWindow.UnsavedPrompt(save => { }));
+            s.TaskError = "The background sync is not set up. Run the multflow installer again.";
+            Render("panel-no-task", new PanelView(s));
+            s.TaskError = null;
             Render("folder-check", new FolderCheckWindow(s, FolderCheckWindow.Sample()));
         }
 

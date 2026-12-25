@@ -126,10 +126,12 @@ namespace Multflow
                 for (var i = 0; i < parts.Length; i++)
                 {
                     path = Path.Combine(path, parts[i]);
-                    if (Directory.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                        return i < parts.Length - 1;  // never look through a link
+                    // Attributes do not follow a link; Directory.Exists would, and waits while the storage computer is off.
+                    var found = File.GetAttributes(path);
+                    if ((found & FileAttributes.ReparsePoint) != 0) return i < parts.Length - 1;  // never look through a link
+                    if ((found & FileAttributes.Directory) == 0) return true;
                 }
-                return !Directory.Exists(path) || Directory.EnumerateFileSystemEntries(path).All(e => Path.GetFileName(e).StartsWith("."));
+                return Directory.EnumerateFileSystemEntries(path).All(e => Path.GetFileName(e).StartsWith("."));
             }
             catch (IOException) { return true; }
             catch (UnauthorizedAccessException) { return true; }
@@ -508,6 +510,22 @@ namespace Multflow
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
         static extern void SHCreateItemFromParsingName(string path, IntPtr context, ref Guid id, out IShellItem item);
 
+        /// A folder on this PC, with no link on the way to it: looking behind one can hang the window.
+        static bool LocalFolder(string path)
+        {
+            try
+            {
+                for (var each = path; each != null && each.Length >= Paths.Farm.Length; each = Path.GetDirectoryName(each))
+                {
+                    var found = File.GetAttributes(each);
+                    if ((found & FileAttributes.ReparsePoint) != 0 || (found & FileAttributes.Directory) == 0) return false;
+                }
+                return true;
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
         void Browse()
         {
             var video = Path.Combine(Paths.Farm, @"projects\video");
@@ -521,8 +539,8 @@ namespace Multflow
             dialog.SetOptions(options | 0x20 | 0x40);  // pick folders, file system only
             dialog.SetTitle("Choose or create the project folder");
             dialog.SetOkButtonLabel("Use Folder");
-            if (!Directory.Exists(start)) start = video;
-            if (Directory.Exists(start))
+            if (!LocalFolder(start)) start = video;
+            if (LocalFolder(start))
             {
                 var id = typeof(IShellItem).GUID;
                 IShellItem folderItem;

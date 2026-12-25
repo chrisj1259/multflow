@@ -60,6 +60,7 @@ namespace Multflow
         // The tray sets these; sample data leaves them empty.
         public Action ShowPanel = delegate { }, ShowProjects = delegate { }, ShowSettings = delegate { }, Quit = delegate { };
         public Action<string> OpenImport = delegate { };          // card path
+        public Func<bool> Choosing = () => false;                // an Import window is on screen
         public Action<string, string> Notify = delegate { };      // text, card path or null
         public Func<bool> Watching = () => false;                 // is the Projects window on screen
         public Action Connected = delegate { };                   // the Connection page saved
@@ -68,11 +69,49 @@ namespace Multflow
         public bool Waiting;
         public void Raise() { if (Changed != null) Changed(); }
 
+        public string TaskError;
+        bool askingTask;
+
+        /// Without the background task nothing syncs, and nothing else would say so. Only an installed app has one.
+        public void CheckTask()
+        {
+            if (askingTask || !Directory.Exists(Path.Combine(Paths.AppDir, "python"))) return;
+            askingTask = true;
+            var ui = Dispatcher.CurrentDispatcher;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string problem = null;
+                try
+                {
+                    var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), "/Query /TN \"multflow sync\" /XML")
+                    { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+                    using (var process = Process.Start(start))
+                    {
+                        process.ErrorDataReceived += delegate { };
+                        process.BeginErrorReadLine();
+                        var xml = process.StandardOutput.ReadToEnd();
+                        process.WaitForExit();
+                        if (process.ExitCode != 0 || xml.Contains("<Enabled>false</Enabled>"))
+                            problem = "The background sync is not set up. Run the multflow installer again.";
+                    }
+                }
+                catch (Exception e) { Paths.Write("task: " + e.Message); }
+                ui.BeginInvoke(new Action(() =>
+                {
+                    askingTask = false;
+                    if (problem == TaskError) return;
+                    TaskError = problem;
+                    Raise();
+                }));
+            });
+        }
+
         public List<string> Problems()
         {
             var all = Overview == null ? new List<string>() : new List<string>(Overview.problems);
             if (OverviewError != null) all.Add(OverviewError);
             if (ScanError != null) all.Add(ScanError);
+            if (TaskError != null) all.Add(TaskError);
             return all;
         }
 
@@ -111,7 +150,7 @@ namespace Multflow
             SetUpload(data.upload ?? new Upload());
             var action = Preferences.card_action;
             // A card that is already in at launch is only announced, never opened.
-            var opened = action == "import" && !first && importer == null && fresh.Count > 0 ? fresh[0].path : null;
+            var opened = action == "import" && !first && importer == null && !Choosing() && fresh.Count > 0 ? fresh[0].path : null;
             if (action != "none")
                 foreach (var card in fresh.Where(c => c.path != opened))
                     Notify(card.name + " connected: " + card.Summary(), card.path);
@@ -191,6 +230,7 @@ namespace Multflow
             var begun = false;
             ImportLine last = null;
             cancelled = false;
+            var written = requested = new ManualResetEvent(false);
             Copying = new Copying { Path = card.path, Name = card.name, Icon = card.icon };
             Notice = null;
             importer = Script.Run(Script.Card, new[] { "--import" }, request, line =>
@@ -226,31 +266,30 @@ namespace Multflow
                 }
                 Raise();
                 Scan();
-            }, 0, true);
+            }, 0, true, written);
             Raise();
         }
+
+        ManualResetEvent requested;
 
         public void CancelImport()
         {
             var process = importer;
             if (process == null) return;
             cancelled = true;
-            // Windows has no SIGTERM: card-import.py stops cleanly on this line.
-            try
+            // Windows has no SIGTERM: card-import.py stops cleanly on this line. An import is never killed.
+            var written = requested;
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                var line = System.Text.Encoding.ASCII.GetBytes("cancel\n");
-                process.StandardInput.BaseStream.Write(line, 0, line.Length);
-                process.StandardInput.BaseStream.Flush();
-            }
-            catch (IOException) { }
-            catch (InvalidOperationException) { }  // already gone
-            // Last resort when the script does not stop: it copies to a .part first, so a kill leaves no half clip.
-            After(30, () =>
-            {
-                if (importer != process) return;
-                try { process.Kill(); }
-                catch (InvalidOperationException) { }
-                catch (System.ComponentModel.Win32Exception) { }
+                try
+                {
+                    written.WaitOne();  // a line ahead of the request would spoil it
+                    var line = System.Text.Encoding.ASCII.GetBytes("cancel\n");
+                    process.StandardInput.BaseStream.Write(line, 0, line.Length);
+                    process.StandardInput.BaseStream.Flush();
+                }
+                catch (IOException) { }
+                catch (InvalidOperationException) { }  // already gone
             });
         }
 
@@ -401,6 +440,7 @@ namespace Multflow
             state.ShowProjects = ShowProjects;
             state.ShowSettings = ShowSettings;
             state.OpenImport = OpenImport;
+            state.Choosing = () => import != null && import.IsVisible;
             state.Quit = Quit;
             state.Watching = () => projects != null && projects.IsVisible;
             state.Connected = Connected;
@@ -417,6 +457,7 @@ namespace Multflow
         public void Start(bool open)
         {
             Updates.Start(state);
+            state.CheckTask();
             Connect(open);
         }
 
@@ -521,6 +562,7 @@ namespace Multflow
             };
             panel = made;
             made.Show();
+            state.CheckTask();
             Watch();
             Refresh();
         }
@@ -624,13 +666,14 @@ namespace Multflow
                 state.Waiting = found != null && found.ready == false;
                 state.Raise();
                 if (error != null) Paths.Write("folders: " + error);
-                if (found != null && found.ready == false)
+                // After an error too: nothing else would ask again until the next start.
+                if (found == null || found.ready == false)
                 {
                     // Ask until the storage computer's first list is here.
                     folderTimer = AppState.Every(launch ? 15 : 3, () => CheckFolders(launch));
                     return;
                 }
-                if (found == null || found.folders == null || found.folders.Count == 0 || folderCheck != null) return;
+                if (found.folders == null || found.folders.Count == 0 || folderCheck != null) return;
                 folderCheck = new FolderCheckWindow(state, found);
                 folderCheck.Closed += delegate { folderCheck = null; state.Scan(); state.RefreshOverview(); };
                 Front(folderCheck);
@@ -672,7 +715,16 @@ namespace Multflow
                 state.Notify("multflow is still working. Quit again when the import or project is done.", null);
                 return;
             }
-            // A window may refuse to close (unsaved connection).
+            var unsaved = application.Windows.OfType<SettingsWindow>().FirstOrDefault(w => w.Unsaved);
+            if (unsaved != null)
+            {
+                ClosePanel();
+                var answer = SettingsWindow.AskUnsaved();
+                if (answer == null) return;
+                if (answer == true) { unsaved.SaveThen(Quit); return; }  // a refusal keeps the app open and shows why
+                unsaved.Discard();
+            }
+            // A window may refuse to close (a save running).
             foreach (var window in application.Windows.Cast<Window>().ToList())
             {
                 if (window is PanelWindow) { ((PanelWindow)window).Dismiss(); continue; }
@@ -708,7 +760,7 @@ namespace Multflow
         {
             if (state.Busy) return;
             // Closing Settings saves a half-typed field. Shutdown closes the rest; their refusals no longer count.
-            foreach (var window in application.Windows.OfType<SettingsWindow>().ToList()) window.Close();
+            foreach (var window in application.Windows.OfType<SettingsWindow>().ToList()) { window.Discard(); window.Close(); }  // never asks
             ShutdownWhenSaved();
         }
 
