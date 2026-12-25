@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -298,7 +299,7 @@ namespace Multflow
             var flow = Flow;
             flow.State = ProjectFlow.Stage.Busy;
             flow.Text = "Checking every file against the storage computer. This can take a few minutes.";
-            RunFlow(new[] { "--finish", flow.Path, flow.Files.ToString(), flow.Bytes.ToString() }, "Could not finish " + flow.Name, output =>
+            RunFlow(new[] { "--finish", flow.Path, flow.Files.ToString(CultureInfo.InvariantCulture), flow.Bytes.ToString(CultureInfo.InvariantCulture) }, "Could not finish " + flow.Name, output =>
             {
                 var cleared = System.Text.RegularExpressions.Regex.Match(output, @"Cleared ([\d.]+) GB");
                 Done(flow.Name + " is finished", cleared.Success
@@ -413,6 +414,12 @@ namespace Multflow
 
         public void Start(bool open)
         {
+            Updates.Start(state);
+            Connect(open);
+        }
+
+        void Connect(bool open)
+        {
             Script.Connection((connection, error, raw) =>
             {
                 if (connection != null) { state.Configured = connection.configured; state.Stranger = connection.stranger; }
@@ -425,6 +432,13 @@ namespace Multflow
                     state.Scan();
                     CheckFolders(true);
                     if (open) ShowPanel(null);
+                }
+                // The script could not say: ask again instead of staying dead.
+                if (connection == null && state.Configured == null)
+                {
+                    var retry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+                    retry.Tick += delegate { retry.Stop(); Connect(false); };
+                    retry.Start();
                 }
             });
         }
@@ -637,6 +651,10 @@ namespace Multflow
                 if (File.Exists(log)) Process.Start("notepad.exe", "\"" + log + "\"");
                 else state.Notify("There is no log yet.", null);
             });
+            add("Check for updates", () => Updates.Check(state));
+            var automatic = new MenuItem { Header = "Install updates automatically", IsCheckable = true, IsChecked = Updates.Automatic };
+            automatic.Click += delegate { Updates.Automatic = automatic.IsChecked; };
+            menu.Items.Add(automatic);
             add("Quit", Quit);
             // Without the foreground a click elsewhere would not close the menu.
             SetForegroundWindow(hidden.Handle);
@@ -663,6 +681,13 @@ namespace Multflow
             application.Shutdown();
         }
 
+        /// --quit: the installer's request. Nothing is asked, but a copy or a project is never cut off.
+        public void Leave()
+        {
+            if (state.Busy) return;
+            application.Shutdown();  // closes every window; their refusals no longer count
+        }
+
         public void Dispose()
         {
             icon.Visible = false;
@@ -671,28 +696,93 @@ namespace Multflow
         }
 
         public void Open() { ShowPanel(null); }
+
+        public void Notes() { Program.ShowNotes(state); }
     }
 
     static class Program
     {
         [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int process);
 
-        /// multflow.exe [--background | --snapshot <folder>]. --background: started at sign-in, show nothing.
+        const string Instance = @"Local\multflow-app", ShowEvent = @"Local\multflow-show",
+            QuitEvent = @"Local\multflow-quit", NoteEvent = @"Local\multflow-note";
+
+        static string Notes { get { return Path.Combine(Paths.Data, "notes"); } }
+
+        // One file per note, so two senders never collide. The text is only ever shown.
+        static void LeaveNote(string text)
+        {
+            try
+            {
+                Directory.CreateDirectory(Notes);
+                var file = Path.Combine(Notes, Guid.NewGuid().ToString("N"));
+                File.WriteAllText(file + ".part", text.Length > 250 ? text.Substring(0, 250) : text);
+                File.Move(file + ".part", file + ".txt");
+            }
+            catch (Exception e) { Paths.Write("note: " + e.Message); }
+        }
+
+        internal static void ShowNotes(AppState state)
+        {
+            try
+            {
+                if (!Directory.Exists(Notes)) return;
+                foreach (var file in Directory.GetFiles(Notes, "*.txt"))
+                {
+                    var fresh = File.GetLastWriteTimeUtc(file) > DateTime.UtcNow.AddMinutes(-10);
+                    var text = File.ReadAllText(file);
+                    File.Delete(file);
+                    if (fresh && text.Length > 0) state.Notify(text, null);
+                }
+            }
+            catch (Exception e) { Paths.Write("note: " + e.Message); }
+        }
+
+        // 0: it ended or none was running. 1: busy, or still there after 30 s.
+        static int AskToQuit()
+        {
+            Mutex running;
+            if (!Mutex.TryOpenExisting(Instance, out running)) return 0;
+            using (running)
+            {
+                EventWaitHandle quit;
+                var clock = Stopwatch.StartNew();
+                while (clock.Elapsed.TotalSeconds < 30)
+                {
+                    if (EventWaitHandle.TryOpenExisting(QuitEvent, out quit)) using (quit) quit.Set();
+                    try
+                    {
+                        if (running.WaitOne(1000)) { running.ReleaseMutex(); return 0; }
+                    }
+                    catch (AbandonedMutexException) { running.ReleaseMutex(); return 0; }
+                }
+                return 1;
+            }
+        }
+
+        /// multflow.exe [--background | --quit | --note <text> | --snapshot <folder>]. --background: started at sign-in, show nothing.
         [STAThread]
         static int Main(string[] args)
         {
             if (args.Length == 2 && args[0] == "--snapshot") return Screens.Draw(args[1]);
+            if (args.Length == 1 && args[0] == "--quit") return AskToQuit();
+            var noting = args.Length == 2 && args[0] == "--note";
+            if (noting) LeaveNote(args[1]);
 
             bool first;
-            using (var mutex = new Mutex(true, @"Local\multflow-app", out first))
-            using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\multflow-show"))
+            using (var mutex = new Mutex(true, Instance, out first))
+            using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEvent))
+            using (var quit = new EventWaitHandle(false, EventResetMode.AutoReset, QuitEvent))
+            using (var note = new EventWaitHandle(false, EventResetMode.AutoReset, NoteEvent))
             {
                 if (!first)
                 {
+                    if (noting) { note.Set(); return 0; }
                     AllowSetForegroundWindow(-1);
                     show.Set();
                     return 0;
                 }
+                quit.Reset();
                 var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
                 Script.Ui = application.Dispatcher;
                 AppDomain.CurrentDomain.UnhandledException += (s, e) => Paths.Write("crash: " + e.ExceptionObject);
@@ -701,10 +791,18 @@ namespace Multflow
                 var tray = new Tray(application);
                 var waiting = ThreadPool.RegisterWaitForSingleObject(show,
                     delegate { application.Dispatcher.BeginInvoke(new Action(tray.Open)); }, null, -1, false);
-                tray.Start(!args.Contains("--background"));
+                // A busy app ignores this; --quit keeps asking until its time is up.
+                var quitting = ThreadPool.RegisterWaitForSingleObject(quit,
+                    delegate { application.Dispatcher.BeginInvoke(new Action(tray.Leave)); }, null, -1, false);
+                var noted = ThreadPool.RegisterWaitForSingleObject(note,
+                    delegate { application.Dispatcher.BeginInvoke(new Action(tray.Notes)); }, null, -1, false);
+                tray.Start(!noting && !args.Contains("--background"));
+                tray.Notes();
                 Paths.Write("started");
                 application.Run();
                 waiting.Unregister(null);
+                quitting.Unregister(null);
+                noted.Unregister(null);
                 tray.Dispose();
                 Paths.Write("quit");
                 return 0;
